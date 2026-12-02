@@ -3,10 +3,11 @@
 # trying out.
 #
 # A new version in tauri.conf.json, pushed to main (or a tag like v0.1.1 naming it), also puts the build up as a
-# pre-release on this repo, tagged v + the version, once: the disk image and the update (Wayza.app.tar.gz). The update key never leaves Graham's Mac, so its signature
-# (Wayza.app.tar.gz.sig) is made there and added to the release after; until it is, wayza.com tells installed apps
-# there is nothing new (wayza-server src/wayza/mac-download.js). A tag needs the signing secrets: a release is never
-# unsigned.
+# pre-release on this repo, tagged v + the version, once: the disk image, the update (Wayza.app.tar.gz) and its
+# signature (Wayza.app.tar.gz.sig), made here with the update key in the TAURI_SIGNING_PRIVATE_KEY secrets (Graham,
+# 2 Dec 2026: before, the key stayed on his Mac and each release waited for him). wayza.com offers installed apps the
+# newest release with a signature (wayza-server src/wayza/mac-download.js). A tag needs the signing secrets: a release
+# is never unsigned.
 name: Build
 on:
   push:
@@ -68,6 +69,8 @@ jobs:
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         env:
           GH_TOKEN: ${{ github.token }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           b=src-tauri/target/universal-apple-darwin/release/bundle
           v=$(jq -r .version src-tauri/tauri.conf.json); TAG="v$v"
@@ -76,5 +79,14 @@ jobs:
           xcrun stapler validate $b/dmg/*.dmg || { echo "A release needs the signing secrets."; exit 1; }
           # The update is the notarised app itself, as the updater expects it: Wayza.app in a .tar.gz.
           COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/Wayza.app.tar.gz" -C $b/macos Wayza.app
+          # Signed with the update key, so installed apps take it (Check for Updates). Without the key the release still
+          # goes up, and its signature can be added after.
+          sig=""
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            npx tauri signer sign "$RUNNER_TEMP/Wayza.app.tar.gz"
+            sig="$RUNNER_TEMP/Wayza.app.tar.gz.sig"
+          else
+            echo "No update key: Check for Updates won't offer $TAG until its signature is added."
+          fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Wayza $v (test)" --notes "Test version of the Wayza app for Mac." \
-            $b/dmg/*.dmg "$RUNNER_TEMP/Wayza.app.tar.gz"
+            $b/dmg/*.dmg "$RUNNER_TEMP/Wayza.app.tar.gz" $sig
