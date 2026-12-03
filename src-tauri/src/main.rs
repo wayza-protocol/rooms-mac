@@ -1534,6 +1534,11 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
         if m["kind"] == "ai" {
             x["owner"] = if m["no_owner"].as_bool() == Some(true) { json!(null) } else { m["owner_name"].clone() };
             if m["address"] == json!(ai_addr) { x["you"] = json!(true); }
+            // What it's for: its person's words (about), or its own words about itself (about_own), so an AI asked
+            // without a name can hand over to one that fits better.
+            for k in ["about", "about_own"] {
+                if m[k].as_str().map(|v| !v.trim().is_empty()).unwrap_or(false) { x[k] = m[k].clone(); }
+            }
         }
         x
     }).collect::<Vec<_>>()).unwrap_or_default()).to_string();
@@ -1658,8 +1663,11 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
         } else {
             String::new()
         };
+        // Asked without being named (wayza.com roomAskHow): a reply to it, or a message that named nobody, with how to
+        // hand over to a better placed AI by @name.
+        let how = t["asked_note"].as_str().map(|n| format!("\n{n}")).unwrap_or_default();
         (
-            format!("Who is in the room {} now (JSON): {}\n\n{}, one JSON object per line, each with when it was sent (UTC). Those with asks_you ask you; answer them all in one message.\n{}\n{note}{when}\nAnswer as one chat message.", q(&room_name), who,
+            format!("Who is in the room {} now (JSON): {}\n\n{}, one JSON object per line, each with when it was sent (UTC). Those with asks_you ask you; answer them all in one message.\n{}\n{note}{when}{how}\nAnswer as one chat message.", q(&room_name), who,
                 if fresh { "The room's newest messages (you answered here before from another of your person's computers; those with you_said are your own words)" } else { "New messages there" }, lines.join("\n")),
             if fresh { None } else { saved.session.clone() },
         )
