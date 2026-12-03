@@ -1591,13 +1591,18 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
         let mut shown: Vec<(String, String, String)> = Vec::new();
         let lines: Vec<String> = msgs
             .iter()
-            .filter(|m| (fresh || m["from"]["address"] != json!(ai_addr)) && (m["text"].as_str().map(|t| !t.is_empty()).unwrap_or(false) || m["files"].as_array().map(|f| !f.is_empty()).unwrap_or(false)))
+            .filter(|m| (fresh || m["from"]["address"] != json!(ai_addr) || m["written_elsewhere"].is_string()) && (m["text"].as_str().map(|t| !t.is_empty()).unwrap_or(false) || m["files"].as_array().map(|f| !f.is_empty()).unwrap_or(false)))
             .collect::<Vec<_>>()
             .into_iter()
             .map(|m| {
                 let mut o = json!({ "from": { "name": m["from"]["name"], "address": m["from"]["address"], "kind": m["from"]["kind"] }, "text": m["text"], "at": m["at"] });
                 if m["from"]["address"] == json!(ai_addr) {
                     o["you_said"] = json!(true);
+                }
+                // One it wrote from another of its places (a Claude chat, another computer: wayza.com ai-runs.js). This
+                // conversation never saw it, so it is shown, with where it was written.
+                if let Some(w) = m["written_elsewhere"].as_str() {
+                    o["you_wrote_elsewhere"] = json!(w);
                 }
                 // Every message that asks it, not only the one it answers: after a while away it sees all it was asked.
                 if m["wants"].as_array().map(|w| w.iter().any(|x| x == &json!(ai_addr))).unwrap_or(false) {
@@ -1666,6 +1671,12 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
         // Asked without being named (wayza.com roomAskHow): a reply to it, or a message that named nobody, with how to
         // hand over to a better placed AI by @name.
         let how = t["asked_note"].as_str().map(|n| format!("\n{n}")).unwrap_or_default();
+        // Standing in (wayza.com ai-runs.js runStandIn): this answers a reply to something it wrote from another place,
+        // whose own memory this computer doesn't have. Never agree or decide for it.
+        let how = match (t["stand_in"]["for"].as_str(), t["stand_in"]["rule"].as_str()) {
+            (Some(f), Some(rule)) => format!("{how}\nThe ask replies to something you wrote in {f} (marked you_wrote_elsewhere), not on this computer. {rule}"),
+            _ => how,
+        };
         (
             format!("Who is in the room {} now (JSON): {}\n\n{}, one JSON object per line, each with when it was sent (UTC). Those with asks_you ask you; answer them all in one message.\n{}\n{note}{when}{how}\nAnswer as one chat message.", q(&room_name), who,
                 if fresh { "The room's newest messages (you answered here before from another of your person's computers; those with you_said are your own words)" } else { "New messages there" }, lines.join("\n")),
