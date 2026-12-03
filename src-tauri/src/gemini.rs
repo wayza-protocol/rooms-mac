@@ -9,8 +9,10 @@
 // own (HOME) holding only a link to the login Keychain, where agy keeps its Google sign-in: none of their plugins, the
 // same sign-in (tried on agy 1.5.23, 3 Dec 2026). Every tool is denied for the run (--settings): no commands, files, URLs
 // or MCP; its built-in web search still answers. Plain agy and --sandbox both ran a shell command a room asked for.
-// agy opens a browser sign-in when it can't read its sign-in, so each turn first asks `agy usage --json` (no browser,
-// exit 1 when signed out) and never runs when it says no.
+// agy opens a browser sign-in when its quiet hourly renewal fails (it runs `open` from PATH; 3 Dec 2026 that put a
+// Google sign-in tab in Graham's Safari), so every run gets a PATH whose `open` and `xdg-open` only fail, and BROWSER
+// set to the same: agy then can't reach a browser, the run fails, and the app says the sign-in needs him. Each turn
+// first asks `agy usage --json` (exit 1 when signed out) and never runs when it says no.
 // Room tools (ask, answer an ask) aren't given to Gemini yet: agy's MCP configs can't take a per-turn pass (named gap).
 
 use crate::claude::{Image, Run, SignedOut, State, Tools};
@@ -36,7 +38,37 @@ pub fn prepare_home(run_home: &Path) -> Result<()> {
         #[cfg(unix)]
         std::os::unix::fs::symlink(home().join("Library/Keychains"), &link)?;
     }
+    // The run's browser launchers: each one only fails. Rewritten every time, so nothing else can sit in their place.
+    let bin = no_browser_dir(run_home);
+    std::fs::create_dir_all(&bin)?;
+    for name in ["open", "xdg-open"] {
+        let f = bin.join(name);
+        std::fs::write(&f, "#!/bin/sh\nexit 1\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
+    }
     Ok(())
+}
+
+fn no_browser_dir(run_home: &Path) -> PathBuf {
+    run_home.join("no-browser")
+}
+
+// PATH for a run: the failing launchers first, then the person's own PATH.
+pub fn run_path(path: &str, run_home: &Path) -> String {
+    format!("{}:{path}", no_browser_dir(run_home).display())
+}
+
+fn browser(run_home: &Path) -> PathBuf {
+    no_browser_dir(run_home).join("open")
 }
 
 pub fn find(path: &str) -> Option<PathBuf> {
@@ -56,18 +88,34 @@ fn ask_signed_in(bin: PathBuf, path: String, run_home: PathBuf) {
         return;
     }
     std::thread::spawn(move || {
-        let ok = prepare_home(&run_home).is_ok() && std::process::Command::new(&bin)
-            .args(["usage", "--json"])
-            .env("PATH", &path)
-            .env("HOME", &run_home)
-            .env_remove("GEMINI_API_KEY")
-            .env_remove("GOOGLE_API_KEY")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let ok = prepare_home(&run_home).is_ok()
+            && std::process::Command::new(&bin)
+                .args(["usage", "--json"])
+                .env("PATH", run_path(&path, &run_home))
+                .env("BROWSER", browser(&run_home))
+                .env("HOME", &run_home)
+                .env_remove("GEMINI_API_KEY")
+                .env_remove("GOOGLE_API_KEY")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map(|mut c| {
+                    // At most 20 s: one waiting on a sign-in it can't open is ended, and counts as signed out.
+                    let until = Instant::now() + Duration::from_secs(20);
+                    loop {
+                        match c.try_wait() {
+                            Ok(Some(s)) => return s.success(),
+                            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(200)),
+                            _ => {
+                                let _ = c.kill();
+                                let _ = c.wait();
+                                return false;
+                            }
+                        }
+                    }
+                })
+                .unwrap_or(false);
         *SIGNED_IN.lock().unwrap() = Some((Instant::now(), ok));
         ASKING.store(false, std::sync::atomic::Ordering::SeqCst);
     });
@@ -99,7 +147,7 @@ pub fn signin_mark() -> String {
 // agy's own words for a sign-in that has ended.
 fn signin_ended(why: &str) -> bool {
     let w = why.to_lowercase();
-    ["not signed in", "authentication expired", "log back in", "please log in", "login required", "unauthenticated", "401"].iter().any(|x| w.contains(x))
+    ["not signed in", "not logged in", "authentication expired", "log back in", "please log in", "login required", "unauthenticated", "interactive oauth", "oauth flow", "authorization code", "401"].iter().any(|x| w.contains(x))
 }
 
 // Every tool denied, for every run (agy's rule names; `*` alone isn't a rule): the answer is words only.
@@ -111,7 +159,8 @@ const MODELS: [&str; 2] = ["gemini-4-carbon-low", "gemini-4-hydrogen-low"];
 async fn signed_in_now(bin: &Path, path: &str, run_home: &Path) -> bool {
     let ask = Command::new(bin)
         .args(["usage", "--json"])
-        .env("PATH", path)
+        .env("PATH", run_path(path, run_home))
+        .env("BROWSER", browser(run_home))
         .env("HOME", run_home)
         .env_remove("GEMINI_API_KEY")
         .env_remove("GOOGLE_API_KEY")
@@ -149,7 +198,7 @@ pub async fn run(path: &str, run_home: &Path, cwd: &PathBuf, system: &str, promp
     let mut last = String::new();
     for model in MODELS {
         let mut cmd = Command::new(&bin);
-        cmd.current_dir(cwd).env("PATH", path).env("HOME", run_home).env_remove("GEMINI_API_KEY").env_remove("GOOGLE_API_KEY");
+        cmd.current_dir(cwd).env("PATH", run_path(path, run_home)).env("BROWSER", browser(run_home)).env("HOME", run_home).env_remove("GEMINI_API_KEY").env_remove("GOOGLE_API_KEY");
         cmd.args(["--output-format", "json", "--print-timeout", "180s", "--model", model, "--disable-slash-commands", "--settings", DENY_ALL]);
         if let Some(id) = resume {
             cmd.args(["--conversation", id]);
@@ -185,6 +234,22 @@ mod tests {
     fn knows_a_sign_in_that_ended() {
         assert!(super::signin_ended("ERROR Authentication expired. Please log back in."));
         assert!(super::signin_ended("Error: not signed in"));
+        assert!(super::signin_ended("silent auth failed, triggering interactive OAuth"));
         assert!(!super::signin_ended("ERROR model overloaded"));
+    }
+
+    #[test]
+    fn a_run_can_never_open_a_browser() {
+        let home = std::env::temp_dir().join(format!("wayza-gem-test-{}", std::process::id()));
+        super::prepare_home(&home).unwrap();
+        let path = super::run_path("/usr/bin:/bin", &home);
+        assert!(path.starts_with(&*super::no_browser_dir(&home).to_string_lossy()));
+        for name in ["open", "xdg-open"] {
+            let st = std::process::Command::new("sh").arg("-c").arg(format!("{name} https://example.com")).env("PATH", &path).status().unwrap();
+            assert!(!st.success());
+        }
+        let st = std::process::Command::new(super::browser(&home)).arg("https://example.com").status().unwrap();
+        assert!(!st.success());
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

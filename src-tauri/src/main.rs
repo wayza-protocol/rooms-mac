@@ -1904,7 +1904,10 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
                     }
                 }
                 Some(id) => {
-                    let _ = api.patch(&format!("/rooms/{}/messages/{}", enc(&room2), enc(id)), &key2, json!({ "text": t })).await;
+                    // Past what one message holds, the bubble keeps its first part until the answer is whole.
+                    if room_len(&t) <= ROOM_MAX {
+                        let _ = api.patch(&format!("/rooms/{}/messages/{}", enc(&room2), enc(id)), &key2, json!({ "text": t })).await;
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(600)).await;
@@ -1980,7 +1983,23 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
                     None => Ok(None),
                 }
             } else {
-                say(run.text).await
+                // A room message holds at most 8,000 characters (3 Dec: a Gemini answer of 8,220 was refused and the
+                // room got nothing): a longer answer goes in as several messages, in order, each one whole paragraphs.
+                let mut parts = room_parts(&run.text).into_iter();
+                let first = say(parts.next().unwrap_or_default()).await;
+                if first.is_ok() {
+                    for rest in parts {
+                        let mut b = json!({ "text": rest });
+                        if let Some(a) = &ask_id {
+                            b["reply_to"] = json!(a);
+                        }
+                        if let Err(e) = app.api.post(&format!("/rooms/{}/messages", enc(room)), Some(&key), b).await {
+                            log(&format!("rest of a long answer not posted in {room}: {e}"));
+                            break;
+                        }
+                    }
+                }
+                first
             };
             match said {
                 Ok(_) => {}
@@ -2025,6 +2044,39 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
             Err(e)
         }
     }
+}
+
+// The most one room message holds, counted as wayza.com counts it (JavaScript string length), with a little room spare.
+const ROOM_MAX: usize = 7900;
+
+fn room_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+// An answer cut into messages the room will take: at paragraph breaks where it can, else at a line, a space, or anywhere.
+fn room_parts(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut rest = text.trim();
+    while room_len(rest) > ROOM_MAX {
+        // The longest prefix that fits, on a char boundary.
+        let mut n = 0;
+        let mut end = 0;
+        for (i, c) in rest.char_indices() {
+            n += c.len_utf16();
+            if n > ROOM_MAX {
+                break;
+            }
+            end = i + c.len_utf8();
+        }
+        let head = &rest[..end];
+        let cut = ["\n\n", "\n", " "].iter().find_map(|sep| head.rfind(sep).filter(|&i| i > end / 2)).unwrap_or(end);
+        parts.push(rest[..cut].trim_end().to_string());
+        rest = rest[cut..].trim_start();
+    }
+    if !rest.is_empty() || parts.is_empty() {
+        parts.push(rest.to_string());
+    }
+    parts
 }
 
 // What an AI says in the room when its turn fails for a reason other than its sign-in: what went wrong, in words the room
@@ -2168,6 +2220,20 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn long_answers_go_in_parts_the_room_takes() {
+        let para = "word ".repeat(300).trim().to_string() + "\n\n";
+        let long = para.repeat(10);
+        let parts = super::room_parts(&long);
+        assert!(parts.len() >= 2);
+        assert!(parts.iter().all(|p| super::room_len(p) <= super::ROOM_MAX && !p.is_empty()));
+        assert!(parts.iter().all(|p| p.ends_with("word")));
+        assert_eq!(parts.join(" ").split_whitespace().count(), long.split_whitespace().count());
+        assert_eq!(super::room_parts("short"), vec!["short".to_string()]);
+        let emoji = "😀".repeat(5000);
+        assert!(super::room_parts(&emoji).iter().all(|p| super::room_len(p) <= super::ROOM_MAX));
+    }
+
     use super::*;
 
     #[test]
