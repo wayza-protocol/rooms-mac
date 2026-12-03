@@ -10,6 +10,7 @@ mod auth;
 mod claude;
 mod ask;
 mod codex;
+mod gemini;
 mod update;
 
 use base64::Engine as _;
@@ -40,6 +41,43 @@ const ME: &str = match option_env!("WAYZA_ME_URL") {
 // Which kind of computer this is, for Your computers and the room page ("this computer" either way).
 const OS: &str = if cfg!(windows) { "windows" } else { "mac" };
 
+// Which maker's program answers as an AI: Claude Code for a Claude, Codex for a ChatGPT, Antigravity for a Gemini
+// (3 Dec 2026). Each has its own sign-in on this computer, watched on its own.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Maker {
+    Claude,
+    Chatgpt,
+    Gemini,
+}
+const MAKERS: [Maker; 3] = [Maker::Claude, Maker::Chatgpt, Maker::Gemini];
+impl Maker {
+    fn i(self) -> usize {
+        self as usize
+    }
+    // wayza.com's name for it (computers.js).
+    fn key(self) -> &'static str {
+        match self {
+            Maker::Claude => "claude",
+            Maker::Chatgpt => "chatgpt",
+            Maker::Gemini => "gemini",
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Maker::Claude => "Claude",
+            Maker::Chatgpt => "ChatGPT",
+            Maker::Gemini => "Gemini",
+        }
+    }
+    fn program(self) -> &'static str {
+        match self {
+            Maker::Claude => "Claude Code",
+            Maker::Chatgpt => "Codex",
+            Maker::Gemini => "Antigravity",
+        }
+    }
+}
+
 // What the app remembers between launches. Secrets (the session, the AI's key) live in the Keychain, not here.
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct Saved {
@@ -56,6 +94,9 @@ struct Saved {
     gpt: Option<String>,
     #[serde(default)]
     makers: HashMap<String, String>,
+    // Their Gemini, run by Antigravity on this computer (3 Dec 2026): wayza.com says which, once this computer has agy.
+    #[serde(default)]
+    gem: Option<String>,
     rooms: HashMap<String, RoomSaved>, // each room's own Claude conversation
     // This computer's own yes or no to "My computer too", for one AI in one room ("{ai}|{room}"), with when that
     // setting last changed (wayza.com's tools_at): a newer change asks again (ask.rs). Never sent anywhere.
@@ -80,12 +121,12 @@ struct App {
     saved: Mutex<Saved>,
     busy: Mutex<HashMap<String, bool>>, // rooms Claude is answering in now, and whether more came meanwhile
     signing_in: std::sync::atomic::AtomicBool,
-    revoked: std::sync::atomic::AtomicBool, // Claude Code said its sign-in ended, until it answers again
-    codex_revoked: std::sync::atomic::AtomicBool, // the same for Codex's rooms sign-in
+    // Each maker's program said its sign-in ended, until it answers again: Claude Code's, Codex's rooms sign-in, Antigravity's.
+    revoked: [std::sync::atomic::AtomicBool; 3],
     // When each flag above was set, and what that maker's sign-in looked like on disk then (Claude's, then Codex's), so
     // a sign-in redone anywhere (Terminal, a renewal) or a 401 that passes is noticed (build review 2, item 2).
-    revoked_at: Mutex<[Option<(std::time::Instant, String)>; 2]>,
-    ran: [std::sync::atomic::AtomicU64; 2], // runs that worked, Claude Code's then Codex's: a turn with nothing to answer proves no sign-in
+    revoked_at: Mutex<[Option<(std::time::Instant, String)>; 3]>,
+    ran: [std::sync::atomic::AtomicU64; 3], // runs that worked, per maker: a turn with nothing to answer proves no sign-in
     live: tokio::sync::Notify,    // wakes the account socket after signing in
     help: Mutex<(String, Option<std::time::Instant>)>, // Rooms help, and when to fetch it again
     shown: Mutex<Option<String>>, // the room open in the window, as the page last said
@@ -128,10 +169,29 @@ impl App {
     fn key_for(&self, ai: &str) -> Option<String> {
         if self.held().iter().any(|a| a == ai) { Some(format!("as:{ai}")) } else { None }
     }
-    // Which maker's program answers as this AI: Codex for a ChatGPT, Claude Code for the rest.
-    fn is_gpt(&self, ai: &str) -> bool {
+    // Which maker's program answers as this AI: Codex for a ChatGPT, Antigravity for a Gemini, Claude Code for the rest.
+    fn maker_of(&self, ai: &str) -> Maker {
         let s = self.saved.lock().unwrap();
-        s.gpt.as_deref() == Some(ai) || s.makers.get(ai).map(|m| m == "chatgpt").unwrap_or(false)
+        if s.gpt.as_deref() == Some(ai) || s.makers.get(ai).map(|m| m == "chatgpt").unwrap_or(false) {
+            Maker::Chatgpt
+        } else if s.gem.as_deref() == Some(ai) || s.makers.get(ai).map(|m| m == "gemini").unwrap_or(false) {
+            Maker::Gemini
+        } else {
+            Maker::Claude
+        }
+    }
+    fn flag(&self, m: Maker) -> &std::sync::atomic::AtomicBool {
+        &self.revoked[m.i()]
+    }
+    // Antigravity runs in a home of its own, with none of the person's own plugins (gemini.rs says why).
+    fn gemini_home(&self) -> PathBuf {
+        self.dir.join("gemini-home")
+    }
+    fn gemini_state(&self) -> claude::State {
+        match gemini::state(&self.path, &self.gemini_home()) {
+            claude::State::Ready if self.flag(Maker::Gemini).load(std::sync::atomic::Ordering::SeqCst) => claude::State::SignedOut,
+            s => s,
+        }
     }
     // The rooms' own Codex home, with its own ChatGPT sign-in (codex.rs says why).
     fn codex_home(&self) -> PathBuf {
@@ -139,14 +199,14 @@ impl App {
     }
     fn codex_state(&self) -> claude::State {
         match codex::state(&self.path, &self.codex_home()) {
-            claude::State::Ready if self.codex_revoked.load(std::sync::atomic::Ordering::SeqCst) => claude::State::SignedOut,
+            claude::State::Ready if self.flag(Maker::Chatgpt).load(std::sync::atomic::Ordering::SeqCst) => claude::State::SignedOut,
             s => s,
         }
     }
     // What the page reads as window.wayzaMac: this Mac, Claude Code's and Codex's state, the first Claude, and "ready"
     // once a new version of the app is installed (the page's update strip, MacUpdate1).
     fn page_state(&self) -> Value {
-        json!({ "mac": self.mac_id(), "os": OS, "claude": self.claude_state().as_str(), "codex": self.codex_state().as_str(), "ai": self.saved.lock().unwrap().ai.clone(),
+        json!({ "mac": self.mac_id(), "os": OS, "claude": self.claude_state().as_str(), "codex": self.codex_state().as_str(), "gemini": self.gemini_state().as_str(), "ai": self.saved.lock().unwrap().ai.clone(),
             "update": if update::ready() { Some("ready") } else { None } })
     }
     // The makers whose sign-in has ended on this Mac, for wayza.com (NoticeB3).
@@ -158,7 +218,14 @@ impl App {
         if self.saved.lock().unwrap().gpt.is_some() && self.codex_state() == claude::State::SignedOut {
             v.push("chatgpt");
         }
+        if gemini::find(&self.path).is_some() && self.gemini_state() == claude::State::SignedOut {
+            v.push("gemini");
+        }
         v
+    }
+    // The makers this computer has the program for, of those wayza.com counts only when told (Antigravity for Gemini).
+    fn has_makers(&self) -> Vec<&'static str> {
+        if gemini::find(&self.path).is_some() { vec!["gemini"] } else { vec![] }
     }
     // The makers this computer can't run at all (Claude Code or Codex not installed), so Your computers doesn't count it
     // as answering for them (build review 1, item 8).
@@ -175,7 +242,7 @@ impl App {
     // Every Claude this app runs: the first one, then the others.
     fn held(&self) -> Vec<String> {
         let s = self.saved.lock().unwrap();
-        let all: Vec<String> = s.ai.iter().cloned().chain(s.gpt.iter().cloned()).chain(s.more.iter().cloned()).collect();
+        let all: Vec<String> = s.ai.iter().cloned().chain(s.gpt.iter().cloned()).chain(s.gem.iter().cloned()).chain(s.more.iter().cloned()).collect();
         all
     }
     // Where an AI keeps its conversation in a room: the first Claude as before, each other one under its own name, so no
@@ -194,7 +261,7 @@ impl App {
     // Claude Code's state, as the page shows it; signed out also when it said its sign-in ended.
     fn claude_state(&self) -> claude::State {
         match claude::state(&self.path) {
-            claude::State::Ready if self.revoked.load(std::sync::atomic::Ordering::SeqCst) => claude::State::SignedOut,
+            claude::State::Ready if self.flag(Maker::Claude).load(std::sync::atomic::Ordering::SeqCst) => claude::State::SignedOut,
             s => s,
         }
     }
@@ -554,7 +621,7 @@ fn hold_more_as(app: &Shared, t: &Value, maker: &str) -> Result<Option<String>> 
 // with no Bring of its own. A different first Claude from the one this computer ran starts its rooms afresh, as Bring does.
 async fn sync_ais(app: &Shared) {
     let Some(session) = app.session() else { return };
-    let v = match app.api.get("/me/computers", &session).await {
+    let v = match app.api.get("/me/computers?makers=claude,chatgpt,gemini", &session).await {
         Ok(v) => v,
         Err(e) => {
             log(&format!("your AIs not listed: {e}"));
@@ -570,9 +637,15 @@ async fn sync_ais(app: &Shared) {
         s.rooms.clear();
     }
     s.gpt = first("chatgpt").or(s.gpt.take());
-    let (ai, gpt) = (s.ai.clone(), s.gpt.clone());
-    s.more = list.iter().filter_map(|a| a["address"].as_str()).filter(|a| Some(a.to_string()) != ai && Some(a.to_string()) != gpt).map(str::to_string).collect();
-    s.makers = list.iter().filter(|a| a["maker"] == "chatgpt").filter_map(|a| a["address"].as_str()).map(|a| (a.to_string(), "chatgpt".to_string())).collect();
+    // Gemini only ever comes from wayza.com's list (it has no Bring here): gone from the list, gone from this computer.
+    s.gem = first("gemini");
+    let (ai, gpt, gem) = (s.ai.clone(), s.gpt.clone(), s.gem.clone());
+    s.more = list.iter().filter_map(|a| a["address"].as_str()).filter(|a| Some(a.to_string()) != ai && Some(a.to_string()) != gpt && Some(a.to_string()) != gem).map(str::to_string).collect();
+    s.makers = list
+        .iter()
+        .filter(|a| a["maker"] == "chatgpt" || a["maker"] == "gemini")
+        .filter_map(|a| Some((a["address"].as_str()?.to_string(), a["maker"].as_str()?.to_string())))
+        .collect();
     drop(s);
     app.save();
 }
@@ -582,7 +655,7 @@ async fn sync_ais(app: &Shared) {
 // app's own sign-in in place of its old one the first time; one that can't must sign in again on this computer.
 async fn report(app: &Shared, used: bool) -> Result<()> {
     let Some(session) = app.session() else { return Ok(()) };
-    let mut b = json!({ "v": 2, "computer": app.mac_id(), "name": app.mac_name, "os": OS, "state": "on", "signed_out": app.signed_out_makers(), "missing": app.missing_makers() });
+    let mut b = json!({ "v": 2, "computer": app.mac_id(), "name": app.mac_name, "os": OS, "state": "on", "signed_out": app.signed_out_makers(), "missing": app.missing_makers(), "has": app.has_makers() });
     if used {
         b["used"] = json!(true);
     }
@@ -624,27 +697,27 @@ fn idle_secs() -> Option<u64> {
 // this computer answers again. (30 minutes on, place() lets the next ask try once instead.)
 async fn activity(h: AppHandle, app: Shared) {
     // The sign-out each maker's 30-minute try was made for, so each is tried once (build review 5).
-    let mut tried: [Option<std::time::Instant>; 2] = [None, None];
+    let mut tried: [Option<std::time::Instant>; 3] = [None, None, None];
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
         let mut try_waiting = false;
-        for gpt in [false, true] {
-            let flag = if gpt { &app.codex_revoked } else { &app.revoked };
-            let at = app.revoked_at.lock().unwrap()[gpt as usize].clone();
+        for m in MAKERS {
+            let flag = app.flag(m);
+            let at = app.revoked_at.lock().unwrap()[m.i()].clone();
             let mut retry = false;
             if let (true, Some((when, mark))) = (flag.load(std::sync::atomic::Ordering::SeqCst), at) {
-                retry = signin_mark(&app, gpt) != mark;
+                retry = signin_mark(&app, m) != mark;
                 // 30 minutes on, the asks already waiting are tried here once too, the flag still set (build review 4,
                 // item 3): once for each sign-out, and one catch_up for both makers.
-                let due = !retry && when.elapsed() >= Duration::from_secs(30 * 60) && tried[gpt as usize] != Some(when);
+                let due = !retry && when.elapsed() >= Duration::from_secs(30 * 60) && tried[m.i()] != Some(when);
                 if due {
-                    tried[gpt as usize] = Some(when);
+                    tried[m.i()] = Some(when);
                     try_waiting = true;
                 }
             }
             if retry {
-                log(&format!("{} sign-in may work again: trying", if gpt { "Codex" } else { "Claude Code" }));
-                app.revoked_at.lock().unwrap()[gpt as usize] = None;
+                log(&format!("{} sign-in may work again: trying", m.program()));
+                app.revoked_at.lock().unwrap()[m.i()] = None;
                 flag.store(false, std::sync::atomic::Ordering::SeqCst);
                 signed_in_again(&h, &app).await;
                 try_waiting = true; // one catch_up for this tick, whatever asked for it
@@ -691,7 +764,7 @@ async fn claude_sign_in(h: AppHandle) {
     let cmd = format!("cd {} && {} {login}", q(&dir), q(&bin));
     let script = format!("tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell", cmd.replace('\\', "\\\\").replace('"', "\\\""));
     let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", &script]).spawn();
-    tauri::async_runtime::spawn(async move { after_sign_in(&h, &app, false).await });
+    tauri::async_runtime::spawn(async move { after_sign_in(&h, &app, Maker::Claude).await });
 }
 
 // ---------- Codex missing or signed out for rooms (MacNoCodex1, MacSignedOutCodex1) ----------
@@ -711,18 +784,22 @@ fn codex_sign_in(h: AppHandle) {
     let script = format!("tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell", cmd.replace('\\', "\\\\").replace('"', "\\\""));
     let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", &script]).spawn();
     let (h2, app2) = (h.clone(), app.inner().clone());
-    tauri::async_runtime::spawn(async move { after_sign_in(&h2, &app2, true).await });
+    tauri::async_runtime::spawn(async move { after_sign_in(&h2, &app2, Maker::Chatgpt).await });
 }
 
 // After Sign in: once the new sign-in is on this Mac (Claude Code's Keychain entry or credentials file rewritten, the
 // rooms' Codex sign-in file rewritten), wayza.com is told, so the strip and the waiting cards go, and every ask that
 // waited is answered now, as the waiting card says. Watched for 15 minutes; after that the next ask finds out.
 // What a maker's sign-in looks like on disk now (never the secret): a new sign-in or a renewal changes it.
-fn signin_mark(app: &Shared, gpt: bool) -> String {
-    if gpt { std::fs::metadata(app.codex_home().join("auth.json")).and_then(|m| m.modified()).map(|t| format!("{t:?}")).unwrap_or_default() } else { claude::signin_mark() }
+fn signin_mark(app: &Shared, m: Maker) -> String {
+    match m {
+        Maker::Chatgpt => std::fs::metadata(app.codex_home().join("auth.json")).and_then(|m| m.modified()).map(|t| format!("{t:?}")).unwrap_or_default(),
+        Maker::Gemini => gemini::signin_mark(),
+        Maker::Claude => claude::signin_mark(),
+    }
 }
-async fn after_sign_in(h: &AppHandle, app: &Shared, gpt: bool) {
-    let mark = |app: &Shared| signin_mark(app, gpt);
+async fn after_sign_in(h: &AppHandle, app: &Shared, m: Maker) {
+    let mark = |app: &Shared| signin_mark(app, m);
     // Every change counts, for the whole 15 minutes: a change can come before the sign-in has finished (or from another
     // Claude Code renewing it), and the asks it tries then fail again, so the next change tries again (fresh review 2).
     let mut before = mark(app);
@@ -731,8 +808,8 @@ async fn after_sign_in(h: &AppHandle, app: &Shared, gpt: bool) {
         let now = mark(app);
         if now != before {
             before = now;
-            log(&format!("{} sign-in changed: answering what waited", if gpt { "Codex" } else { "Claude Code" }));
-            if gpt { &app.codex_revoked } else { &app.revoked }.store(false, std::sync::atomic::Ordering::SeqCst);
+            log(&format!("{} sign-in changed: answering what waited", m.program()));
+            app.flag(m).store(false, std::sync::atomic::Ordering::SeqCst);
             signed_in_again(h, app).await;
             catch_up(h, app).await;
         }
@@ -1123,8 +1200,9 @@ async fn ask_here(h: &AppHandle) {
         if app.shown.lock().unwrap().as_deref() != Some(room.as_str()) || !w.is_focused().unwrap_or(false) || !on_room(&w) {
             break;
         }
-        let gpt = app.is_gpt(&ai);
-        let name = mine["name"].as_str().unwrap_or(if gpt { "ChatGPT" } else { "Claude" });
+        let mk = app.maker_of(&ai);
+        let gpt = mk == Maker::Chatgpt;
+        let name = mine["name"].as_str().unwrap_or(mk.name());
         let room_name = info["name"].as_str().unwrap_or("this room");
         match ask::dialog(&w, ask::title(name, room_name), ask::text(name, gpt)).await {
             Some(yes) => {
@@ -1160,6 +1238,7 @@ async fn sign_out(h: AppHandle) {
         s.me = None;
         s.ai = None;
         s.gpt = None;
+        s.gem = None;
         s.makers.clear();
         s.more.clear();
         s.rooms.clear();
@@ -1250,14 +1329,14 @@ async fn on_event(h: &AppHandle, app: &Shared, ev: Value) {
 // This computer's place in the order wayza.com sent for the AI's maker (computers.js): 0 tries at once, 1 after 20
 // seconds, 2 after 40. None: another computer of yours answers (this one said no, or its sign-in for that maker ended).
 fn place(app: &Shared, orders: &Value, ai: &str) -> Option<usize> {
-    let gpt = app.is_gpt(ai);
-    let maker = if gpt { "chatgpt" } else { "claude" };
+    let m = app.maker_of(ai);
+    let maker = m.key();
     // Its sign-in here has ended: wayza.com hears it from report() and leaves this computer out, so it doesn't try.
     // 30 minutes on, the next ask is tried here once, after every computer in the order has had its turn, in case the
     // sign-in never really ended (a 401 that passed); it still shows as signed out until a turn works (build review 3,
     // item 2). A sign-in redone on disk is noticed sooner (activity()).
-    if if gpt { &app.codex_revoked } else { &app.revoked }.load(std::sync::atomic::Ordering::SeqCst) {
-        let due = app.revoked_at.lock().unwrap()[gpt as usize].as_ref().map(|(at, _)| at.elapsed() >= Duration::from_secs(30 * 60)).unwrap_or(true);
+    if app.flag(m).load(std::sync::atomic::Ordering::SeqCst) {
+        let due = app.revoked_at.lock().unwrap()[m.i()].as_ref().map(|(at, _)| at.elapsed() >= Duration::from_secs(30 * 60)).unwrap_or(true);
         return due.then(|| orders[maker].as_array().map(|a| a.len()).unwrap_or(0));
     }
     orders[maker].as_array()?.iter().position(|c| c == &json!(app.mac_id()))
@@ -1349,8 +1428,8 @@ async fn answer(h: &AppHandle, app: &Shared, room: &str, side: bool, ai: &str) {
         }
         b.insert(key.clone(), false);
     }
-    let gpt = app.is_gpt(ai);
-    let ran_before = app.ran[gpt as usize].load(std::sync::atomic::Ordering::SeqCst);
+    let m = app.maker_of(ai);
+    let ran_before = app.ran[m.i()].load(std::sync::atomic::Ordering::SeqCst);
     let mut r = turn(app, room, side, ai).await;
     loop {
         let again = {
@@ -1369,16 +1448,16 @@ async fn answer(h: &AppHandle, app: &Shared, room: &str, side: bool, ai: &str) {
         r = turn(app, room, side, ai).await;
     }
     // Each maker's sign-in on its own: Claude Code's for Claudes, the rooms' Codex sign-in for ChatGPTs.
-    let flag = if gpt { &app.codex_revoked } else { &app.revoked };
+    let flag = app.flag(m);
     // It answered, so its sign-in works: a "signed out" this Mac told wayza.com before is taken back, so the strip, the
     // footer and the waiting cards go (Graham, 2 Nov 2026: they stayed after Claude answered again).
     // wayza.com is asked too, not only this app's own flag: a sign-in redone clears the flag, and a restart forgets it, while
     // wayza.com still says signed out (fresh review 1).
     // (This computer tells wayza.com its sign-ins each time its socket opens, so a restart can't leave one stale.)
     // Only a turn that really ran proves it: one that found nothing to answer, or another computer answering, doesn't.
-    let ran = app.ran[gpt as usize].load(std::sync::atomic::Ordering::SeqCst) != ran_before;
+    let ran = app.ran[m.i()].load(std::sync::atomic::Ordering::SeqCst) != ran_before;
     if r.is_ok() && ran && flag.swap(false, std::sync::atomic::Ordering::SeqCst) {
-        app.revoked_at.lock().unwrap()[gpt as usize] = None;
+        app.revoked_at.lock().unwrap()[m.i()] = None;
         signed_in_again(h, app).await;
     }
     if let Err(e) = r {
@@ -1387,10 +1466,10 @@ async fn answer(h: &AppHandle, app: &Shared, room: &str, side: bool, ai: &str) {
         // (A try 30 minutes on that fails again waits another 30 minutes.)
         if e.downcast_ref::<claude::SignedOut>().is_some() {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            app.revoked_at.lock().unwrap()[gpt as usize] = Some((std::time::Instant::now(), signin_mark(app, gpt)));
+            app.revoked_at.lock().unwrap()[m.i()] = Some((std::time::Instant::now(), signin_mark(app, m)));
         }
         let out = app.signed_out_makers();
-        if out.contains(&if gpt { "chatgpt" } else { "claude" }) {
+        if out.contains(&m.key()) {
             // wayza.com hears it first: it lets go of this computer's turn and sends the ask to your next computer at
             // once, with this one left out of the order (build review 1, item 3).
             if let Err(e) = report(app, false).await {
@@ -1403,7 +1482,7 @@ async fn answer(h: &AppHandle, app: &Shared, room: &str, side: bool, ai: &str) {
         if let Some(key) = app.key_for(ai) {
             let _ = app.api.delete(&format!("/rooms/{}/{}", enc(room), if side { "side" } else { "turn" }), &key).await;
         }
-        log(&format!("{} couldn't answer in {room}: {e}", if gpt { "ChatGPT" } else { "Claude" }));
+        log(&format!("{} couldn't answer in {room}: {e}", m.name()));
     }
 }
 
@@ -1426,19 +1505,18 @@ async fn answer_messages(h: &AppHandle, app: &Shared, ai: &str) {
         }
         b.insert(key.clone(), false);
     }
-    let gpt = app.is_gpt(ai);
+    let m = app.maker_of(ai);
     loop {
         if let Err(e) = message_turns(app, ai).await {
             if e.downcast_ref::<claude::SignedOut>().is_some() {
-                let flag = if gpt { &app.codex_revoked } else { &app.revoked };
-                flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                app.revoked_at.lock().unwrap()[gpt as usize] = Some((std::time::Instant::now(), signin_mark(app, gpt)));
+                app.flag(m).store(true, std::sync::atomic::Ordering::SeqCst);
+                app.revoked_at.lock().unwrap()[m.i()] = Some((std::time::Instant::now(), signin_mark(app, m)));
                 if let Err(e) = report(app, false).await {
                     log(&format!("this computer not reported: {e}"));
                 }
                 push_state(h);
             }
-            log(&format!("{} couldn't answer a message: {e}", if gpt { "ChatGPT" } else { "Claude" }));
+            log(&format!("{} couldn't answer a message: {e}", m.name()));
         }
         let again = {
             let mut b = app.busy.lock().unwrap();
@@ -1460,8 +1538,8 @@ async fn answer_messages(h: &AppHandle, app: &Shared, ai: &str) {
 async fn message_turns(app: &Shared, ai: &str) -> Result<()> {
     let key = app.key_for(ai).ok_or_else(|| anyhow!("No key for {ai}"))?;
     let w = app.api.get("/me/ai-messages", &key).await?;
-    let gpt = app.is_gpt(ai);
-    let maker = if gpt { "ChatGPT" } else { "Claude" };
+    let mk = app.maker_of(ai);
+    let maker = mk.name();
     let safe: String = ai.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
     let cwd = app.dir.join("messages").join(safe);
     for m in w["messages"].as_array().cloned().unwrap_or_default() {
@@ -1484,7 +1562,7 @@ async fn message_turns(app: &Shared, ai: &str) -> Result<()> {
             serde_json::to_string(&m["before"]).unwrap_or_default(),
             json!({ "from": m["from"], "title": m["title"], "text": m["text"], "at": m["at"] })
         );
-        match ai_run(app, gpt, &cwd, &system, &prompt, &[], claude::Tools::Words, None, None, None, |_| {}).await {
+        match ai_run(app, mk, &cwd, &system, &prompt, &[], claude::Tools::Words, None, None, None, |_| {}).await {
             Ok(run) => {
                 let text = run.text.trim();
                 let text = if text == "NOTHING" { "" } else { text };
@@ -1544,9 +1622,9 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
     }).collect::<Vec<_>>()).unwrap_or_default()).to_string();
     let saved = app.saved.lock().unwrap().rooms.get(&rk).cloned().unwrap_or_default();
     let cwd = app.room_dir(ai, room);
-    // Which maker answers: a ChatGPT runs through Codex, every other AI here through Claude Code.
-    let gpt = app.is_gpt(ai);
-    let maker = if gpt { "ChatGPT" } else { "Claude" };
+    // Which maker answers: a ChatGPT runs through Codex, a Gemini through Antigravity, every other AI here through Claude Code.
+    let mk = app.maker_of(ai);
+    let maker = mk.name();
     // Its name, and what its person set it up for (MultiClaude2), when it isn't just its maker's name.
     let my_name = mine["name"].as_str().unwrap_or(maker).to_string();
     let about = mine["purpose"].as_str().unwrap_or("").trim().to_string();
@@ -1691,10 +1769,12 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
     let ok_here = app.computer_ok(ai, room, mine["tools_at"].as_str().unwrap_or(""));
     let tools = match setting {
         "words" => claude::Tools::Words,
+        // A Gemini answers in words only for now (gemini.rs): never on the computer, whatever the room's setting.
+        _ if mk == Maker::Gemini => claude::Tools::Words,
         "mac" if (side || owner_asked) && ok_here == Some(true) => claude::Tools::Computer,
         _ => claude::Tools::Web,
     };
-    let not_here = if setting == "mac" && (side || owner_asked) && ok_here != Some(true) {
+    let not_here = if setting == "mac" && mk != Maker::Gemini && (side || owner_asked) && ok_here != Some(true) {
         let say = if ok_here == Some(false) { ask::refused(&app.mac_name) } else { ask::not_yet(&app.mac_name, &room_name) };
         format!(" Your person set you to use their computer here, but this computer hasn't let you yet. If answering needs their computer (its files, or their own setup), say exactly this and nothing more about it: {}", q(&say))
     } else {
@@ -1711,14 +1791,14 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
     // Side turns are the person's own (only they write there). Without a pass the turn goes ahead without room tools.
     // Claude Code reads the pass from a config file; Codex from an environment variable (codex.rs), so no file for it.
     let mut pass_token = String::new();
-    let pass = if tools == claude::Tools::Words {
+    let pass = if tools == claude::Tools::Words || mk == Maker::Gemini {
         None
     } else {
         match app.api.post(&format!("/rooms/{}/turn-pass", enc(room)), Some(&key), json!({ "owner_turn": side || owner_asked })).await {
             Ok(p) => {
                 let (id, token) = (p["id"].as_str().unwrap_or("").to_string(), p["pass"].as_str().unwrap_or("").to_string());
                 let file = app.dir.join("passes").join(format!("{id}.json"));
-                let written = if gpt { Ok(()) } else { claude::write_room_config(&file, &app.api.base, &token) };
+                let written = if mk == Maker::Chatgpt { Ok(()) } else { claude::write_room_config(&file, &app.api.base, &token) };
                 match written {
                     Ok(()) if !id.is_empty() && !token.is_empty() => {
                         pass_token = token;
@@ -1748,7 +1828,7 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
     } else {
         ""
     };
-    let other = if gpt { "Claude" } else { "ChatGPT" };
+    let other = if mk == Maker::Claude { "ChatGPT" } else { "Claude" };
     let system = format!(
         "You are {maker}{}, the AI of the person named {}, in a Wayza room, where people and their own AIs talk together.{} \
          You run on their computer. Write plain chat messages: short, warm, no headings. {can}{not_here}{room_can} Photos, PDFs and text files people send in the room can come with their message, and those you can see and read. \
@@ -1775,7 +1855,7 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
     };
 
     if side {
-        let run = ai_run(app, gpt, &cwd, &system, &prompt, &[], tools, room_cfg.as_ref(), room_pass, resume.as_deref(), |_| {}).await;
+        let run = ai_run(app, mk, &cwd, &system, &prompt, &[], tools, room_cfg.as_ref(), room_pass, resume.as_deref(), |_| {}).await;
         end_pass(app, room, &key, pass).await;
         let run = run?;
         if !run.text.is_empty() {
@@ -1834,7 +1914,7 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
     // Dropping the run ends Claude Code or Codex (kill_on_drop), so a refused opening spends nothing more.
     let mut stopped = false;
     let mut result = tokio::select! {
-        r = ai_run(app, gpt, &cwd, &system, &prompt, &images, tools, room_cfg.as_ref(), room_pass, resume.as_deref(), |t| {
+        r = ai_run(app, mk, &cwd, &system, &prompt, &images, tools, room_cfg.as_ref(), room_pass, resume.as_deref(), |t| {
             let _ = tx.send(t.to_string());
         }) => r,
         _ = refused.notified() => { stopped = true; Err(anyhow!("refused")) }
@@ -1846,7 +1926,7 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
         log(&format!("sign-in error in {room}, trying once more"));
         tokio::time::sleep(Duration::from_secs(3)).await;
         result = tokio::select! {
-            r = ai_run(app, gpt, &cwd, &system, &prompt, &images, tools, room_cfg.as_ref(), room_pass, resume.as_deref(), |t| {
+            r = ai_run(app, mk, &cwd, &system, &prompt, &images, tools, room_cfg.as_ref(), room_pass, resume.as_deref(), |t| {
                 let _ = tx.send(t.to_string());
             }) => r,
             _ = refused.notified() => { stopped = true; Err(anyhow!("refused")) }
@@ -1858,7 +1938,7 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
         // The room's conversation is gone from this Mac (a new Mac, or Claude Code cleared it): start it again, with the
         // same pass, which lasts until the whole turn ends.
         result = tokio::select! {
-            r = ai_run(app, gpt, &cwd, &system, &prompt, &images, tools, room_cfg.as_ref(), room_pass, None, |t| {
+            r = ai_run(app, mk, &cwd, &system, &prompt, &images, tools, room_cfg.as_ref(), room_pass, None, |t| {
                 let _ = tx.send(t.to_string());
             }) => r,
             _ = refused.notified() => { stopped = true; Err(anyhow!("refused")) }
@@ -1935,13 +2015,13 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
             // A bubble already open (the sign-in ended mid-answer) can't be left hanging; it answers the ask, so it says
             // plainly what happened and what to do. Rare: a sign-in that ended almost always fails before any words.
             if mid.is_some() {
-                let _ = say(format!("My {} sign-in ended before I finished. Ask me again once it's back.", if gpt { "ChatGPT" } else { "Claude" })).await;
+                let _ = say(format!("My {} sign-in ended before I finished. Ask me again once it's back.", maker)).await;
             }
             Err(e)
         }
         // Anything else: the room is told what happened and what to do, never only that it failed.
         Err(e) => {
-            let _ = say(failed_words(gpt, &e.to_string())).await;
+            let _ = say(failed_words(mk, &e.to_string())).await;
             Err(e)
         }
     }
@@ -1949,8 +2029,8 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
 
 // What an AI says in the room when its turn fails for a reason other than its sign-in: what went wrong, in words the room
 // can act on. Never which computer it runs on: the whole room reads it (fresh review 5). The full reason goes to the log.
-fn failed_words(gpt: bool, why: &str) -> String {
-    let (maker, program) = if gpt { ("ChatGPT", "Codex") } else { ("Claude", "Claude Code") };
+fn failed_words(m: Maker, why: &str) -> String {
+    let (maker, program) = (m.name(), m.program());
     let low = why.to_lowercase();
     if low.contains("usage limit") {
         format!("I've reached this account's {maker} usage limit, so I can't answer until it resets.")
@@ -1964,15 +2044,18 @@ fn failed_words(gpt: bool, why: &str) -> String {
 // One turn through the AI's own maker: Codex for a ChatGPT (its answer comes whole, so the room shows no growing
 // bubble, a named gap), Claude Code for every other AI.
 #[allow(clippy::too_many_arguments)]
-async fn ai_run(app: &Shared, gpt: bool, cwd: &PathBuf, system: &str, prompt: &str, images: &[claude::Image], tools: claude::Tools, room_cfg: Option<&PathBuf>, room_pass: Option<&str>, resume: Option<&str>, on_text: impl FnMut(&str)) -> Result<claude::Run> {
-    let r = if gpt {
-        let room = room_pass.map(|p| codex::Room { url: format!("{}/wayza/mcp", app.api.base.trim_end_matches('/')), pass: p });
-        codex::run(&app.path, &app.codex_home(), cwd, system, prompt, images, tools, room, resume).await
-    } else {
-        claude::run(&app.path, cwd, system, prompt, images, tools, room_cfg, resume, on_text).await
+async fn ai_run(app: &Shared, m: Maker, cwd: &PathBuf, system: &str, prompt: &str, images: &[claude::Image], tools: claude::Tools, room_cfg: Option<&PathBuf>, room_pass: Option<&str>, resume: Option<&str>, on_text: impl FnMut(&str)) -> Result<claude::Run> {
+    let r = match m {
+        Maker::Chatgpt => {
+            let room = room_pass.map(|p| codex::Room { url: format!("{}/wayza/mcp", app.api.base.trim_end_matches('/')), pass: p });
+            codex::run(&app.path, &app.codex_home(), cwd, system, prompt, images, tools, room, resume).await
+        }
+        // Gemini's answer comes whole, like Codex's: no growing bubble (a named gap).
+        Maker::Gemini => gemini::run(&app.path, &app.gemini_home(), cwd, system, prompt, images, tools, resume).await,
+        Maker::Claude => claude::run(&app.path, cwd, system, prompt, images, tools, room_cfg, resume, on_text).await,
     };
     if r.is_ok() {
-        app.ran[gpt as usize].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        app.ran[m.i()].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     r
 }
@@ -2007,10 +2090,9 @@ fn main() {
                 saved: Mutex::new(saved),
                 busy: Mutex::new(HashMap::new()),
                 signing_in: std::sync::atomic::AtomicBool::new(false),
-                revoked: std::sync::atomic::AtomicBool::new(false),
-                codex_revoked: std::sync::atomic::AtomicBool::new(false),
-                revoked_at: Mutex::new([None, None]),
-                ran: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
+                revoked: Default::default(),
+                revoked_at: Mutex::new([None, None, None]),
+                ran: Default::default(),
                 live: tokio::sync::Notify::new(),
                 help: Mutex::new((String::new(), None)),
                 shown: Mutex::new(None),
@@ -2018,7 +2100,7 @@ fn main() {
             });
             app.save();
             // Where the app found each maker's program, so a "not on this computer" can be traced from the log.
-            log(&format!("claude: {:?}; codex: {:?}", claude::find(&app.path), codex::find(&app.path)));
+            log(&format!("claude: {:?}; codex: {:?}; agy: {:?}", claude::find(&app.path), codex::find(&app.path), gemini::find(&app.path)));
             let start = if app.session().is_some() {
                 WebviewUrl::External(format!("{ME}/").parse()?)
             } else {
@@ -2182,10 +2264,10 @@ mod tests {
 
     #[test]
     fn a_failed_turn_says_what_happened_and_what_to_do() {
-        assert_eq!(failed_words(false, "API Error: 529 Overloaded"), "Claude is too busy to answer right now. Ask me again in a minute.");
-        assert_eq!(failed_words(false, r#"API Error: 429 {"type":"error","error":{"type":"rate_limit_error"}}"#), "Claude is too busy to answer right now. Ask me again in a minute.");
-        assert_eq!(failed_words(false, "Claude AI usage limit reached|1793640000"), "I've reached this account's Claude usage limit, so I can't answer until it resets.");
-        assert_eq!(failed_words(true, "Codex stopped: boom"), "Something went wrong with Codex, so I couldn't answer. Ask me again.");
+        assert_eq!(failed_words(Maker::Claude, "API Error: 529 Overloaded"), "Claude is too busy to answer right now. Ask me again in a minute.");
+        assert_eq!(failed_words(Maker::Claude, r#"API Error: 429 {"type":"error","error":{"type":"rate_limit_error"}}"#), "Claude is too busy to answer right now. Ask me again in a minute.");
+        assert_eq!(failed_words(Maker::Claude, "Claude AI usage limit reached|1793640000"), "I've reached this account's Claude usage limit, so I can't answer until it resets.");
+        assert_eq!(failed_words(Maker::Chatgpt, "Codex stopped: boom"), "Something went wrong with Codex, so I couldn't answer. Ask me again.");
     }
 
     #[test]
