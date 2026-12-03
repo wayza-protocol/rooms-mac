@@ -698,8 +698,14 @@ fn idle_secs() -> Option<u64> {
 async fn activity(h: AppHandle, app: Shared) {
     // The sign-out each maker's 30-minute try was made for, so each is tried once (build review 5).
     let mut tried: [Option<std::time::Instant>; 3] = [None, None, None];
+    let mut ticks: u64 = 0;
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
+        ticks += 1;
+        // Every 5 minutes the Dock is counted again too, in case a "read" or a message never reached this Mac.
+        if ticks % 5 == 0 {
+            badge(&h, &app).await;
+        }
         let mut try_waiting = false;
         for m in MAKERS {
             let flag = app.flag(m);
@@ -1411,6 +1417,10 @@ async fn badge(h: &AppHandle, app: &Shared) {
         return; // a count asked for later is already on the Dock
     }
     *shown = asked;
+    static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    if LAST.swap(n, std::sync::atomic::Ordering::SeqCst) != n {
+        log(&format!("dock count {n}"));
+    }
     if let Some(w) = window(h) {
         let _ = w.set_badge_count(if n > 0 { Some(n as i64) } else { None });
     }
@@ -2141,7 +2151,14 @@ fn main() {
                     push_state(&h); // Claude Code may have been installed, or signed in, meanwhile
                     // A room switched to "My computer too" somewhere else asks when you come back to it here.
                     let h = h.clone();
-                    tauri::async_runtime::spawn(async move { ask_here(&h).await });
+                    tauri::async_runtime::spawn(async move {
+                        // The Dock's count is counted again whenever you come back, so it can't stay on a room that
+                        // was read while a "read" never reached this Mac (Graham, 3 Dec 2026: a 1 on the Dock, nothing
+                        // unread in the app).
+                        let app = h.state::<Shared>().inner().clone();
+                        badge(&h, &app).await;
+                        ask_here(&h).await
+                    });
                 }
             });
             a.manage(app);
