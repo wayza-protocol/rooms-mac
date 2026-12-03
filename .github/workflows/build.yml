@@ -71,6 +71,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # tauri signer sign (CLI 2.1.0) reads the key from TAURI_PRIVATE_KEY and its password from
+          # TAURI_PRIVATE_KEY_PASSWORD, not the TAURI_SIGNING_ names the build uses: without these the 0.1.5 release
+          # failed with "Unable to find the private key" (3 Dec 2026).
+          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           b=src-tauri/target/universal-apple-darwin/release/bundle
           v=$(jq -r .version src-tauri/tauri.conf.json); TAG="v$v"
