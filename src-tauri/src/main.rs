@@ -2030,39 +2030,6 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
     }
 }
 
-// The most one room message holds, counted as wayza.com counts it (JavaScript string length), with a little room spare.
-const ROOM_MAX: usize = 7900;
-
-fn room_len(s: &str) -> usize {
-    s.encode_utf16().count()
-}
-
-// An answer cut into messages the room will take: at paragraph breaks where it can, else at a line, a space, or anywhere.
-fn room_parts(text: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut rest = text.trim();
-    while room_len(rest) > ROOM_MAX {
-        // The longest prefix that fits, on a char boundary.
-        let mut n = 0;
-        let mut end = 0;
-        for (i, c) in rest.char_indices() {
-            n += c.len_utf16();
-            if n > ROOM_MAX {
-                break;
-            }
-            end = i + c.len_utf8();
-        }
-        let head = &rest[..end];
-        let cut = ["\n\n", "\n", " "].iter().find_map(|sep| head.rfind(sep).filter(|&i| i > end / 2)).unwrap_or(end);
-        parts.push(rest[..cut].trim_end().to_string());
-        rest = rest[cut..].trim_start();
-    }
-    if !rest.is_empty() || parts.is_empty() {
-        parts.push(rest.to_string());
-    }
-    parts
-}
-
 // What an AI says in the room when its turn fails for a reason other than its sign-in: what went wrong, in words the room
 // can act on. Never which computer it runs on: the whole room reads it (fresh review 5). The full reason goes to the log.
 fn failed_words(m: Maker, why: &str) -> String {
