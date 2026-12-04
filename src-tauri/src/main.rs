@@ -1566,17 +1566,23 @@ async fn answer(h: &AppHandle, app: &Shared, room: &str, side: bool, ai: &str) {
         app.revoked_at.lock().unwrap()[m.i()] = None;
         signed_in_again(h, app).await;
     }
-    if let Err(e) = &r {
-        if let Some(Held(until)) = e.downcast_ref::<Held>() {
-            let wait = (until - now_secs()).clamp(5, 660) as u64 + 5;
-            log(&format!("{ai} in {room}: another computer of yours holds it; trying again in {wait} s"));
-            let (h2, app2, room2, ai2) = (h.clone(), app.clone(), room.to_string(), ai.to_string());
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(wait)).await;
-                Box::pin(answer(&h2, &app2, &room2, side, &ai2)).await;
-            });
-            return;
+    // Another computer of yours holds this turn: wait for the hold to lapse and try again, twice at most, still holding
+    // this AI's place here so nothing else starts it meanwhile. A hold that lapses with the ask taken up finds nothing.
+    for _ in 0..2 {
+        let Some(until) = r.as_ref().err().and_then(|e| e.downcast_ref::<Held>()).map(|x| x.0) else { break };
+        let wait = (until - now_secs()).clamp(5, 660) as u64 + 5;
+        log(&format!("{ai} in {room}: another computer of yours holds it; trying again in {wait} s"));
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        app.busy.lock().unwrap().insert(key.clone(), false);
+        r = turn(app, room, side, ai).await;
+        let again = app.busy.lock().unwrap().remove(&key) == Some(true);
+        if again && r.is_ok() {
+            r = turn(app, room, side, ai).await;
         }
+    }
+    if r.as_ref().err().and_then(|e| e.downcast_ref::<Held>()).is_some() {
+        log(&format!("{ai} in {room}: still held by another computer of yours; the 5-minute check tries again"));
+        return;
     }
     if let Err(e) = r {
         // A sign-in that has ended shows as signed out (MacSignedOut1, MacSignedOutCodex1), even when the program's own
