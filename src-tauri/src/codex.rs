@@ -227,6 +227,16 @@ pub async fn run_own(path: &str, home: &Path, cwd: &Path, tmp: &Path, system: &s
 
 async fn run_child(mut cmd: Command) -> Result<Run> {
     let mut child = cmd.spawn()?;
+    // stderr is read alongside stdout: a person's own chat loads their own MCP servers, which can write more than a pipe
+    // holds, and Codex would stall writing it while this waits on stdout.
+    let err_task = child.stderr.take().map(|mut e| {
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut b = Vec::new();
+            let _ = e.read_to_end(&mut b).await;
+            String::from_utf8_lossy(&b).into_owned()
+        })
+    });
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let (mut text, mut session, mut failed): (Option<String>, Option<String>, Option<String>) = (None, None, None);
     while let Some(line) = lines.next_line().await? {
@@ -240,11 +250,7 @@ async fn run_child(mut cmd: Command) -> Result<Run> {
         }
     }
     let status = child.wait().await?;
-    let mut err = String::new();
-    if let Some(mut e) = child.stderr.take() {
-        use tokio::io::AsyncReadExt;
-        let _ = e.read_to_string(&mut err).await;
-    }
+    let err = match err_task { Some(t) => t.await.unwrap_or_default(), None => String::new() };
     let why = failed.clone().unwrap_or_default() + " " + err.lines().filter(|l| !l.starts_with("WARNING")).last().unwrap_or("");
     // Its ChatGPT sign-in for rooms has ended: the room shows it signed out (MacSignedOutCodex1).
     if text.is_none() && (why.contains("401") || why.contains("Unauthorized") || why.to_lowercase().contains("not logged in") || why.contains("codex login")) {
