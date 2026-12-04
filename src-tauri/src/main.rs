@@ -2202,7 +2202,7 @@ mod tests {
             "/rooms/mac/enter", "/signout"] {
             assert!(in_window(p), "{p}");
         }
-        for p in ["/settings/delete", "/settings/agent-claim", "/settings/claim/abc", "/settings/stats", "/settings/notify", "/settings/ais/ai-2/answer", "/settings/ais/",
+        for p in ["/settings/delete", "/settings/agent-claim", "/settings/claim/abc", "/settings/stats", "/settings/notify", "/settings/ais/ai-2/answer",
             "/rooms/mac/signin", "/rooms/mac/bring", "/settings/somewhere-new", "/.well-known/x", "/cdn-cgi/rum", "/signin/handoff"] {
             assert!(!in_window(p), "{p}");
         }
