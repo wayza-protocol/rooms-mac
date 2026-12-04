@@ -1024,6 +1024,34 @@ async fn turn_read(app: &Shared, room: &str, key: &str, upto: &Option<String>, a
     }
 }
 
+// A turn another computer holds, until this time (Unix seconds).
+#[derive(Debug)]
+struct Held(i64);
+impl std::fmt::Display for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "another computer holds it until {}", self.0)
+    }
+}
+impl std::error::Error for Held {}
+
+// An ISO time from wayza.com (2026-12-04T18:08:54.123Z) as Unix seconds.
+fn chrono_secs(iso: &str) -> Option<i64> {
+    let (d, t) = iso.split_once('T')?;
+    let mut dp = d.split('-').map(|x| x.parse::<i64>().ok());
+    let (y, mo, da) = (dp.next()??, dp.next()??, dp.next()??);
+    let t = t.trim_end_matches('Z');
+    let mut tp = t.split(':');
+    let (hh, mm) = (tp.next()?.parse::<i64>().ok()?, tp.next()?.parse::<i64>().ok()?);
+    let ss = tp.next()?.split('.').next()?.parse::<i64>().ok()?;
+    // Days from 1970-01-01 (civil-from-days, Howard Hinnant).
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = if y2 >= 0 { y2 } else { y2 - 399 } / 400;
+    let yoe = y2 - era * 400;
+    let doy = (153 * (mo + if mo > 2 { -3 } else { 9 }) + 2) / 5 + da - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some((era * 146097 + doe - 719468) * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
 fn now_secs() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
@@ -1503,6 +1531,18 @@ async fn answer(h: &AppHandle, app: &Shared, room: &str, side: bool, ai: &str) {
         app.revoked_at.lock().unwrap()[m.i()] = None;
         signed_in_again(h, app).await;
     }
+    if let Err(e) = &r {
+        if let Some(Held(until)) = e.downcast_ref::<Held>() {
+            let wait = (until - now_secs()).clamp(5, 660) as u64 + 5;
+            log(&format!("{ai} in {room}: another computer of yours holds it; trying again in {wait} s"));
+            let (h2, app2, room2, ai2) = (h.clone(), app.clone(), room.to_string(), ai.to_string());
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                Box::pin(answer(&h2, &app2, &room2, side, &ai2)).await;
+            });
+            return;
+        }
+    }
     if let Err(e) = r {
         // A sign-in that has ended shows as signed out (MacSignedOut1, MacSignedOutCodex1), even when the program's own
         // files still look signed in.
@@ -1702,7 +1742,17 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
         // messages since its read position (the newest 40 at most, with the ask always among them), and how far this
         // turn reads. Nothing that asks it, and no turn runs. Nothing about what it has read is kept on this Mac.
         let t = app.api.get(&format!("/rooms/{}/turn", enc(room)), &key).await?;
-        let Some(ask) = t["ask"].as_str().map(str::to_string) else { return Ok(()) };
+        // Another computer of yours holds this turn (it took it and hasn't finished or let go). Before 4 Dec 2026 this
+        // ended here with no word, and nothing tried again until someone wrote (Launch desk): now it is logged, and
+        // answer() tries again once the hold lapses.
+        if t["held"] == json!(true) {
+            let until = t["held_until"].as_str().and_then(|u| chrono_secs(u)).unwrap_or(now_secs() + 600);
+            bail!(Held(until));
+        }
+        let Some(ask) = t["ask"].as_str().map(str::to_string) else {
+            log(&format!("nothing waiting for {ai} in {room}"));
+            return Ok(());
+        };
         // Another computer of yours took this AI's last turn here: this computer's conversation is missing it, so it
         // starts a new one from the room's newest messages, its own earlier words among them, marked you_said.
         fresh = t["fresh"] == true;
