@@ -1682,7 +1682,7 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
         let mut shown: Vec<(String, String, String)> = Vec::new();
         let lines: Vec<String> = msgs
             .iter()
-            .filter(|m| (fresh || m["from"]["address"] != json!(ai_addr) || m["written_elsewhere"].is_string()) && (m["text"].as_str().map(|t| !t.is_empty()).unwrap_or(false) || m["files"].as_array().map(|f| !f.is_empty()).unwrap_or(false)))
+            .filter(|m| (fresh || m["from"]["address"] != json!(ai_addr) || m["written_elsewhere"].is_string()) && (m["text"].as_str().map(|t| !t.is_empty()).unwrap_or(false) || m["files"].as_array().map(|f| !f.is_empty()).unwrap_or(false) || (m["kind"] == "handoff" && m["handoff"].is_object())))
             .collect::<Vec<_>>()
             .into_iter()
             .map(|m| {
@@ -1711,6 +1711,16 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
                     if a["choices"].is_array() { x["choices"] = a["choices"].clone(); }
                     if a["free_text"].as_bool() == Some(true) { x["free_text"] = json!(true); }
                     o["ask"] = x;
+                }
+                // A hand-off card: a job handed to an AI here, with its id (for room_handoff_update) and its steps.
+                if m["kind"] == "handoff" && m["handoff"].is_object() {
+                    let h = &m["handoff"];
+                    let mut x = json!({ "id": h["id"], "job": h["job"], "status": h["status"] });
+                    if m["wants"].as_array().map(|w| w.iter().any(|y| y == &json!(ai_addr))).unwrap_or(false) { x["to_you"] = json!(true); }
+                    for k in ["notes", "result_to", "steps"] {
+                        if !h[k].is_null() { x[k] = h[k].clone(); }
+                    }
+                    o["handoff"] = x;
                 }
                 if let Some(files) = m["files"].as_array().filter(|f| !f.is_empty()) {
                     o["files"] = json!(files.iter().map(|f| {
@@ -1834,9 +1844,9 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
     let room_pass = pass.as_ref().map(|_| pass_token.as_str());
     let room_can = if pass.is_some() {
         if side || owner_asked {
-            " In this room you also have room tools: read the room, ask someone here a question they answer with a tap (yes or no, a few choices, or their own words), answer or pass on an ask made to you, and take back an ask you made. Answer an ask made to you with room_ask_answer, using its id; pass it to your person with room_ask_pass, with a short note, when only they should say. When you answer an ask with the tool, you don't need to write anything as well."
+            " In this room you also have room tools: read the room, ask someone here a question they answer with a tap (yes or no, a few choices, or their own words), answer or pass on an ask made to you, and take back an ask you made. Answer an ask made to you with room_ask_answer, using its id; pass it to your person with room_ask_pass, with a short note, when only they should say. When you answer an ask with the tool, you don't need to write anything as well. A hand-off card in the room is a job handed to an AI: when one is to_you, do the job, report progress with room_handoff_update using its id, and your reply can be the result. Never @name an AI just to thank it."
         } else {
-            " In this room you also have room tools: read the room, ask your person or another AI here a question they answer with a tap, answer or pass on an ask made to you, and take back an ask you made. Someone other than your person wrote in this turn, so you can't ask other people here; ask your person first. Answer an ask made to you with room_ask_answer, using its id; pass it to your person with room_ask_pass, with a short note, when only they should say. When you answer an ask with the tool, you don't need to write anything as well."
+            " In this room you also have room tools: read the room, ask your person or another AI here a question they answer with a tap, answer or pass on an ask made to you, and take back an ask you made. Someone other than your person wrote in this turn, so you can't ask other people here; ask your person first. Answer an ask made to you with room_ask_answer, using its id; pass it to your person with room_ask_pass, with a short note, when only they should say. When you answer an ask with the tool, you don't need to write anything as well. A hand-off card in the room is a job handed to an AI: when one is to_you, do the job, report progress with room_handoff_update using its id, and your reply can be the result. Never @name an AI just to thank it."
         }
     } else {
         ""

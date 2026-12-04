@@ -89,8 +89,20 @@ pub fn login_command(bin: &Path, home: &Path) -> String {
     format!("CODEX_HOME={} {} login", q(home), q(bin))
 }
 
-// The turn's room tools, as Codex calls them (wayza-room's five; there's no post tool, the app posts the answer).
-const ROOM_TOOLS: [&str; 5] = ["room_read", "room_ask", "room_ask_answer", "room_ask_pass", "room_ask_take_back"];
+// The turn's room tools, as Codex calls them (there's no post tool, the app posts the answer).
+const ROOM_TOOLS: [&str; 11] = [
+    "room_read",
+    "room_ask",
+    "room_ask_answer",
+    "room_ask_pass",
+    "room_ask_take_back",
+    "room_page",
+    "room_page_save",
+    "room_file",
+    "room_search",
+    "room_handoff_update",
+    "room_delete",
+];
 
 // A string as a TOML value for -c (a JSON string is a valid TOML basic string).
 fn toml(s: &str) -> String {
