@@ -796,11 +796,46 @@ async fn claude_sign_in(h: AppHandle) {
         Ok(Ok(o)) => String::from_utf8_lossy(&o.stdout).into_owned(),
         _ => String::new(),
     };
+    // Claude's long-lived token where this Claude Code makes one: Claude's own page opens, the person says yes there, and
+    // this app keeps the token, so its runs never reach a sign-in's time limit (4 Dec 2026, Launch desk). The screen is
+    // recorded to a file only this app reads (script, owner-only, wide enough that the token isn't wrapped), and wiped
+    // with the window's scrollback once Claude Code is done.
+    if claude::can_make_token(&bin) {
+        let out = dir.join("token-screen.txt");
+        let _ = std::fs::remove_file(&out);
+        let cmd = format!("cd {} && umask 077 && stty cols 500; /usr/bin/script -q {} {} setup-token; printf '\\033[2J\\033[3J\\033[H'; echo 'Done. Wayza has kept Claude'\\''s sign-in. You can close this window.'", q(&dir), q(&out), q(&bin));
+        let script = format!("tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell", cmd.replace('\\', "\\\\").replace('"', "\\\""));
+        let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", &script]).spawn();
+        tauri::async_runtime::spawn(async move { after_token(&h, &app, out).await });
+        return;
+    }
     let login = if help.lines().any(|l| l.trim_start().starts_with("login")) { "auth login" } else { "/login" };
     let cmd = format!("cd {} && {} {login}", q(&dir), q(&bin));
     let script = format!("tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell", cmd.replace('\\', "\\\\").replace('"', "\\\""));
     let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", &script]).spawn();
     tauri::async_runtime::spawn(async move { after_sign_in(&h, &app, Maker::Claude).await });
+}
+
+// Waits up to 15 minutes for the token on Claude Code's screen, keeps it, deletes the screen, and answers what waited.
+async fn after_token(h: &AppHandle, app: &Shared, out: PathBuf) {
+    for _ in 0..450 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let Ok(screen) = std::fs::read(&out) else { continue };
+        let Some(t) = claude::token_in(&String::from_utf8_lossy(&screen)) else { continue };
+        let _ = std::fs::remove_file(&out);
+        if let Err(e) = auth::keep(claude::TOKEN_ACCOUNT, &t) {
+            log(&format!("Claude's token not kept: {e}"));
+            return;
+        }
+        log("Claude Code set up for this app with a long-lived token: answering what waited");
+        app.flag(Maker::Claude).store(false, std::sync::atomic::Ordering::SeqCst);
+        app.revoked_at.lock().unwrap()[Maker::Claude.i()] = None;
+        signed_in_again(h, app).await;
+        catch_up(h, app).await;
+        return;
+    }
+    let _ = std::fs::remove_file(&out);
+    log("Claude's token setup wasn't finished within 15 minutes");
 }
 
 // ---------- Codex missing or signed out for rooms (MacNoCodex1, MacSignedOutCodex1) ----------
@@ -1548,6 +1583,11 @@ async fn answer(h: &AppHandle, app: &Shared, room: &str, side: bool, ai: &str) {
         // files still look signed in.
         // (A try 30 minutes on that fails again waits another 30 minutes.)
         if e.downcast_ref::<claude::SignedOut>().is_some() {
+            // This app's token refused (revoked at claude.ai, or past its year): it goes, so the next Sign in makes a new one.
+            if m == Maker::Claude && claude::token().is_some() {
+                auth::forget(claude::TOKEN_ACCOUNT);
+                log("Claude's long-lived token was refused: forgotten, so Sign in makes a new one");
+            }
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
             app.revoked_at.lock().unwrap()[m.i()] = Some((std::time::Instant::now(), signin_mark(app, m)));
         }
@@ -1747,7 +1787,7 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
         // answer() tries again once the hold lapses.
         if t["held"] == json!(true) {
             let until = t["held_until"].as_str().and_then(|u| chrono_secs(u)).unwrap_or(now_secs() + 600);
-            bail!(Held(until));
+            return Err(Held(until).into());
         }
         let Some(ask) = t["ask"].as_str().map(str::to_string) else {
             log(&format!("nothing waiting for {ai} in {room}"));
