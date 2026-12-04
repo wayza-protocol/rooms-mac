@@ -121,6 +121,7 @@ struct App {
     saved: Mutex<Saved>,
     busy: Mutex<HashMap<String, bool>>, // rooms Claude is answering in now, and whether more came meanwhile
     signing_in: std::sync::atomic::AtomicBool,
+    sign_cancel: tokio::sync::Notify, // a new press of Continue in your browser ends the sign-in still waiting
     // Each maker's program said its sign-in ended, until it answers again: Claude Code's, Codex's rooms sign-in, Antigravity's.
     revoked: [std::sync::atomic::AtomicBool; 3],
     // When each flag above was set, and what that maker's sign-in looked like on disk then (Claude's, then Codex's), so
@@ -298,6 +299,21 @@ fn init_script(app: &App) -> String {
   // The account pages wear the app's header here, not the website's (AppAcct1): see site-chrome.js IN_MAC.
   var mark = function () {{ var d = document.documentElement; if (d) d.classList.add('in-mac'); return !!d; }};
   if (!mark()) {{ var o = new MutationObserver(function () {{ if (mark()) o.disconnect(); }}); o.observe(document, {{ childList: true }}); }}
+  // The window has no title bar of its own, so its whole top edge moves it, on every page, as a Mac title bar does
+  // (Graham, 4 Dec 2026: it only moved from beside the traffic lights). Anything you can click there stays clickable;
+  // a double click zooms, as macOS does, once the mouse hasn't moved.
+  var TOP = 30, down = null, tap = function (e) {{ return e.target && e.target.closest && e.target.closest('a,button,input,select,textarea,label,summary,[role=button],[role=link],[role=switch],[contenteditable]:not([contenteditable=false]),[tabindex]:not([tabindex="-1"]),[data-tauri-drag-region=false]'); }};
+  var win = function (c) {{ try {{ window.__TAURI_INTERNALS__.invoke('plugin:window|' + c); }} catch (e) {{}} }};
+  document.addEventListener('mousedown', function (e) {{
+    if (e.button !== 0 || e.clientY >= TOP || tap(e) || e.defaultPrevented || (e.target.closest && e.target.closest('[data-tauri-drag-region]'))) return;
+    if (e.detail === 2) {{ down = [e.clientX, e.clientY]; return; }}
+    if (e.detail !== 1) return;
+    e.preventDefault(); win('start_dragging');
+  }}, true);
+  document.addEventListener('mouseup', function (e) {{
+    if (e.button === 0 && e.detail === 2 && down && e.clientX === down[0] && e.clientY === down[1] && e.clientY < TOP && !tap(e) && !(e.target.closest && e.target.closest('[data-tauri-drag-region]'))) win('internal_toggle_maximize');
+    if (e.detail !== 1) down = null;
+  }}, true);
   window.wayzaMac = {st};
   window.__wayzaMacSet = function (s) {{ window.wayzaMac = s; document.dispatchEvent(new CustomEvent('wayza-mac')); }};
   var inv = function (c, a) {{ try {{ return window.__TAURI_INTERNALS__.invoke(c, a || {{}}); }} catch (e) {{}} }};
@@ -400,13 +416,24 @@ async fn sign_in(h: AppHandle) -> Result<(), String> {
 async fn do_sign_in(h: &AppHandle) -> Result<()> {
     use std::sync::atomic::Ordering;
     let app = h.state::<Shared>().inner().clone();
-    if app.signing_in.swap(true, Ordering::SeqCst) {
-        return Ok(()); // one browser sign-in at a time
+    // One browser sign-in at a time, and the newest wins: pressing the button again ends the one still waiting (its tab
+    // may be closed or lost), so the button is never stuck (Graham, 4 Dec 2026: greyed out with no way out).
+    for _ in 0..40 {
+        if !app.signing_in.swap(true, Ordering::SeqCst) {
+            break;
+        }
+        app.sign_cancel.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    log("sign-in: opening the browser");
     // The app is still signed in, only its window isn't (its cookie ended, or it moved to wayza.me): the window signs in
     // again with the app's own sign-in, at most once a minute, before asking for the browser.
     let r = if reenter(h, &app).await { Ok(()) } else { sign_in_once(h, &app).await };
     app.signing_in.store(false, Ordering::SeqCst);
+    match &r {
+        Ok(()) => log("sign-in: done"),
+        Err(e) => log(&format!("sign-in: {e}")),
+    }
     r
 }
 
@@ -429,11 +456,14 @@ async fn reenter(h: &AppHandle, app: &Shared) -> bool {
 async fn sign_in_once(h: &AppHandle, app: &Shared) -> Result<()> {
     let p = auth::pkce();
     let state = auth::random(24);
-    let q = auth::round_trip("signin", &state, |port| {
+    let trip = auth::round_trip("signin", &state, |port| {
         let url = format!("{ME}/rooms/mac/signin?challenge={}&port={port}&state={state}&mac={}", p.challenge, enc(&app.mac_name));
         h.opener().open_url(url, None::<&str>).map_err(|e| anyhow!(e.to_string()))
-    })
-    .await?;
+    });
+    let q = tokio::select! {
+        r = trip => r?,
+        _ = app.sign_cancel.notified() => return Err(anyhow!("ended: a newer sign-in started")),
+    };
     let Some(code) = q.get("code") else { return Ok(()) }; // Not now
     let t = app.api.token(code, &p.verifier).await?;
     auth::keep("session", t["session"].as_str().ok_or_else(|| anyhow!("no session"))?)?;
@@ -2087,6 +2117,7 @@ async fn end_pass(app: &Shared, room: &str, key: &str, pass: Option<(String, Pat
 }
 
 fn main() {
+    auth::never_ask(); // before anything reads the Keychain
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
@@ -2106,6 +2137,7 @@ fn main() {
                 saved: Mutex::new(saved),
                 busy: Mutex::new(HashMap::new()),
                 signing_in: std::sync::atomic::AtomicBool::new(false),
+                sign_cancel: tokio::sync::Notify::new(),
                 revoked: Default::default(),
                 revoked_at: Mutex::new([None, None, None]),
                 ran: Default::default(),

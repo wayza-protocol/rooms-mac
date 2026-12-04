@@ -1,11 +1,11 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "window",
-  "description": "On a Mac, where the window has no title bar of its own, the pages the window shows may move it by their top bars (marked data-tauri-drag-region) and zoom it on a double-click. Nothing else.",
+  "description": "On a Mac, where the window has no title bar of its own, every wayza.me page the window shows may move it by its top edge or its top bars (marked data-tauri-drag-region) and zoom it on a double-click. Nothing else.",
   "windows": ["main"],
   "platforms": ["macOS"],
   "remote": {
-    "urls": ["https://wayza.me/settings", "https://wayza.me/settings/*", "https://wayza.me/rooms", "https://wayza.me/rooms/*", "https://wayza.me/join/*"]
+    "urls": ["https://wayza.me", "https://wayza.me/", "https://wayza.me/*"]
   },
   "permissions": ["core:window:allow-start-dragging", "core:window:allow-internal-toggle-maximize"]
 }
