@@ -1136,14 +1136,17 @@ fn in_window(path: &str) -> bool {
     if p == "/settings" || p.starts_with("/settings/") {
         return p == "/settings"
             || ["/settings/photo", "/settings/turned-away", "/settings/me.json"].contains(&p)
-            || (!p[10..].contains('/') && ACCOUNT_TABS.contains(&&p[10..]));
+            || (!p[10..].contains('/') && ACCOUNT_TABS.contains(&&p[10..]))
+            // Each AI's own page (the new setup pages, 4 Dec 2026): Your AIs opens one AI at a time.
+            || (p.starts_with("/settings/ais/") && !p[14..].is_empty() && !p[14..].contains('/'));
     }
     // Anything else on wayza.me: Home, Chats, Rooms, Places, a place or a passport. A wayza.me page the window can't use
     // answers with a way back, and wayza.com's pages (help, docs) open in your web browser as before.
     !p.starts_with("/.") && !p.starts_with("/cdn-cgi/")
 }
-// The account page's sections (dashboard.js TABS on wayza.com).
-const ACCOUNT_TABS: &[&str] = &["front-door", "messages", "requests", "reach", "picture", "ais", "apps", "computers", "meet", "activity", "feedback", "security"];
+// The account page's sections (dashboard.js TABS on wayza.com), and Share and the Record from the new setup pages.
+const ACCOUNT_TABS: &[&str] = &["front-door", "messages", "requests", "door", "address", "reach", "picture", "ais", "record", "share", "apps", "computers", "meet",
+    "activity", "webhook", "feedback", "security", "sidebar"];
 
 fn passport_url(address: &str) -> Option<String> {
     let a = address.trim();
@@ -2194,11 +2197,12 @@ mod tests {
     #[test]
     fn wayza_me_pages_stay_in_the_window() {
         for p in ["/", "/chats", "/chats/priya", "/chats/new", "/places", "/places/new", "/nowai", "/nowai/t/abc", "/graham", "/graham/ai-2",
-            "/settings", "/settings/reach", "/settings/security", "/settings/photo", "/rooms", "/rooms/room_1", "/join/abc", "/records/x",
+            "/settings", "/settings/reach", "/settings/security", "/settings/photo", "/settings/share", "/settings/record", "/settings/ais/ai-2",
+            "/doors", "/doors/front", "/rooms", "/rooms/room_1", "/join/abc", "/records/x",
             "/rooms/mac/enter", "/signout"] {
             assert!(in_window(p), "{p}");
         }
-        for p in ["/settings/delete", "/settings/agent-claim", "/settings/claim/abc", "/settings/stats", "/settings/notify",
+        for p in ["/settings/delete", "/settings/agent-claim", "/settings/claim/abc", "/settings/stats", "/settings/notify", "/settings/ais/ai-2/answer", "/settings/ais/",
             "/rooms/mac/signin", "/rooms/mac/bring", "/settings/somewhere-new", "/.well-known/x", "/cdn-cgi/rum", "/signin/handoff"] {
             assert!(!in_window(p), "{p}");
         }
