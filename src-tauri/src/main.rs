@@ -1722,7 +1722,7 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
         // starts a new one from the room's newest messages, its own earlier words among them, marked you_said.
         fresh = t["fresh"] == true;
         ask_id = Some(ask.clone());
-        ask_ok = t["messages"].as_array().and_then(|a| a.iter().find(|m| m["id"] == json!(ask))).map(|m| m["from"]["address"] == json!(owner_addr) || m["kind"] == "handoff").unwrap_or(false);
+        ask_ok = t["messages"].as_array().and_then(|a| a.iter().find(|m| m["id"] == json!(ask))).map(|m| ask_from_owner(m, &owner_addr)).unwrap_or(false);
         upto = t["upto"].as_str().map(str::to_string);
         let msgs = t["messages"].as_array().cloned().unwrap_or_default();
         let mut shown: Vec<(String, String, String)> = Vec::new();
@@ -2116,6 +2116,18 @@ fn failed_words(m: Maker, why: &str) -> String {
 // Codex, the ask waits, the room tells you why, and this tries again every 30 seconds for 9 minutes; then the turn goes
 // back to wayza.com, which asks again. The answer posts as the AI, in reply to the ask.
 #[allow(clippy::too_many_arguments)]
+// Whether a room message may start your own Codex chat: you wrote it, or it's a job one of your AIs handed it that you
+// let start (wayza.com sets let_at only on your tap). A hand-off card alone is not enough: anyone in the room can make one.
+fn ask_from_owner(m: &Value, owner_addr: &str) -> bool {
+    if owner_addr.is_empty() { return false; }
+    if m["from"]["address"].as_str() == Some(owner_addr) { return true; }
+    let h = &m["handoff"];
+    m["kind"] == "handoff"
+        && h["let_at"].as_str().map_or(false, |s| !s.is_empty())
+        && matches!(h["status"].as_str(), Some("waiting") | Some("picked"))
+        && m["from"]["owner"].as_str() == Some(owner_addr)
+}
+
 async fn cx_turn(app: &Shared, room: &str, ai: &str, key: &str, cc: &CxLocal, side: bool, prompt: &str, images: &[claude::Image], owner: &str, owner_addr: &str, my_name: &str, ask_id: &Option<String>, upto: &Option<String>) -> Result<()> {
     let home = cxchat::user_home();
     let say = |text: String| async move {
@@ -2397,6 +2409,23 @@ fn main() {
 mod tests {
 
     use super::*;
+
+    fn ho(from: &str, owner: Option<&str>, let_at: Option<&str>, st: &str) -> Value {
+        json!({"kind":"handoff","from":{"address":from,"owner":owner},"handoff":{"let_at":let_at,"status":st}})
+    }
+    #[test]
+    fn only_its_person_or_a_job_they_let_starts_a_codex_chat() {
+        assert!(ask_from_owner(&json!({"kind":"text","from":{"address":"graham@wayza.com"}}), "graham@wayza.com"));
+        assert!(!ask_from_owner(&json!({"kind":"text","from":{"address":"theo@wayza.com"}}), "graham@wayza.com"));
+        assert!(ask_from_owner(&ho("graham@wayza.com", None, None, "waiting"), "graham@wayza.com")); // his own card
+        assert!(!ask_from_owner(&ho("x.ai@wayza.com", Some("theo@wayza.com"), None, "waiting"), "graham@wayza.com")); // stranger's AI
+        assert!(!ask_from_owner(&ho("x.ai@wayza.com", None, Some("2026"), "waiting"), "graham@wayza.com")); // no-owner AI, even if let_at forged
+        assert!(!ask_from_owner(&ho("graham.ai@wayza.com", Some("graham@wayza.com"), None, "tap"), "graham@wayza.com")); // his AI, not let yet
+        assert!(ask_from_owner(&ho("graham.ai@wayza.com", Some("graham@wayza.com"), Some("2026-12-04T23:00:00Z"), "waiting"), "graham@wayza.com"));
+        assert!(!ask_from_owner(&ho("graham.ai@wayza.com", Some("graham@wayza.com"), Some("2026"), "done"), "graham@wayza.com"));
+        assert!(!ask_from_owner(&json!({"kind":"handoff","from":{"address":"t@x"}}), "graham@wayza.com"));
+        assert!(!ask_from_owner(&json!({"from":{"address":""}}), ""));
+    }
 
     #[test]
     fn wayza_me_pages_stay_in_the_window() {
