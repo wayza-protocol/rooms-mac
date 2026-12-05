@@ -4931,7 +4931,7 @@ dependencies = [
 
 [[package]]
 name = "wayza-rooms"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
