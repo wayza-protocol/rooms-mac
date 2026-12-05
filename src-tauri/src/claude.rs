@@ -95,8 +95,29 @@ pub fn find(path: &str) -> Option<PathBuf> {
     places.into_iter().find(|p| p.is_file())
 }
 
-// Signed in: Claude Code keeps its sign-in in the login Keychain, or in ~/.claude/.credentials.json.
+// Claude's long-lived token for this app's runs (`claude setup-token`, 4 Dec 2026): a sign-in made with Claude Code's
+// own login reaches a time limit it can't renew, and then every ask waits for a person (Launch desk, 4 Dec). Kept in
+// this app's own Keychain entry (auth.rs, never a password box) and given to each run as CLAUDE_CODE_OAUTH_TOKEN.
+pub const TOKEN_ACCOUNT: &str = "claude-code-token";
+pub fn token() -> Option<String> {
+    crate::auth::kept(TOKEN_ACCOUNT).filter(|t| t.starts_with("sk-ant-oat"))
+}
+// The token in what `claude setup-token` printed: its colours and the rest of its screen left out.
+pub fn token_in(screen: &str) -> Option<String> {
+    let i = screen.find("sk-ant-oat")?;
+    let t: String = screen[i..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    (t.len() > 40).then_some(t)
+}
+// Whether this Claude Code can make one (it needs a Claude subscription, which the sign-in page says).
+pub fn can_make_token(bin: &PathBuf) -> bool {
+    std::process::Command::new(bin).args(["setup-token", "--help"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+}
+
+// Signed in: this app's token, or Claude Code's own sign-in in the login Keychain or ~/.claude/.credentials.json.
 fn signed_in() -> bool {
+    if token().is_some() {
+        return true;
+    }
     let keychain = std::process::Command::new("/usr/bin/security")
         .args(["find-generic-password", "-s", "Claude Code-credentials"])
         .stdout(Stdio::null())
@@ -189,12 +210,18 @@ pub enum Tools {
 
 // The room's own tools for this turn (wayza.com's turn pass), as Claude Code calls them. The pass itself is only in the
 // MCP config file, never on the command line, where `ps` would show it.
-pub const ROOM_TOOLS: [&str; 5] = [
+pub const ROOM_TOOLS: [&str; 11] = [
     "mcp__wayza-room__room_read",
     "mcp__wayza-room__room_ask",
     "mcp__wayza-room__room_ask_answer",
     "mcp__wayza-room__room_ask_pass",
     "mcp__wayza-room__room_ask_take_back",
+    "mcp__wayza-room__room_page",
+    "mcp__wayza-room__room_page_save",
+    "mcp__wayza-room__room_file",
+    "mcp__wayza-room__room_search",
+    "mcp__wayza-room__room_handoff_update",
+    "mcp__wayza-room__room_delete",
 ];
 
 // The MCP config file for a turn pass: only the person's Mac user can read it, and it goes when the turn ends.
@@ -217,6 +244,9 @@ pub async fn run(path: &str, cwd: &PathBuf, system: &str, prompt: &str, images: 
     // Room tools, when wayza.com gave this turn a pass: allowed without asking, like the turn's other tools.
     let room_tools = if room.is_some() { format!(",{}", ROOM_TOOLS.join(",")) } else { String::new() };
     cmd.current_dir(cwd).env("PATH", path).args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
+    if let Some(t) = token() {
+        cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t);
+    }
     match tools {
         Tools::Words => {
             cmd.args(["--tools", "", "--disallowedTools", "*"]);

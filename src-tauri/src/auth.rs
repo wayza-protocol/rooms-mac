@@ -79,7 +79,7 @@ fn page(done: bool) -> String {
 }
 
 // The app's own secrets, in the login Keychain. Each is read from the Keychain at most once per launch and then held in
-// memory: until builds are signed, every new build makes macOS ask for each read that hasn't had "Always Allow".
+// memory. macOS is never allowed to ask about them (never_ask).
 const SERVICE: &str = "com.wayza.rooms";
 static HELD: std::sync::Mutex<Option<std::collections::HashMap<String, Option<String>>>> = std::sync::Mutex::new(None);
 
@@ -87,8 +87,30 @@ fn held<T>(f: impl FnOnce(&mut std::collections::HashMap<String, Option<String>>
     let mut g = HELD.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Default::default))
 }
+// macOS never asks about the Keychain for this app (Graham, 4 Dec 2026: replacing 0.1.0, whose build signed its own
+// entries, raised a login-keychain password box for each one, and his keychain password wasn't his Mac's). With asking
+// turned off, an entry this build may not read reads as none, so the app simply shows its sign-in, and saving over such
+// an entry removes it first. Claude Code's own sign-in is read by the security tool, a separate program, so it isn't
+// touched by this.
+pub fn never_ask() {
+    #[cfg(target_os = "macos")]
+    {
+        use security_framework::os::macos::keychain::SecKeychain;
+        match SecKeychain::disable_user_interaction() {
+            // The lock turns asking back on when dropped; this app never wants it back.
+            Ok(lock) => std::mem::forget(lock),
+            Err(e) => crate::log(&format!("keychain: couldn't turn off asking: {e}")),
+        }
+    }
+}
 pub fn keep(account: &str, secret: &str) -> Result<()> {
-    keyring::Entry::new(SERVICE, account)?.set_password(secret).map_err(|e| anyhow!(e))?;
+    let e = keyring::Entry::new(SERVICE, account)?;
+    if let Err(first) = e.set_password(secret) {
+        // An entry an older build left that this one may not change: remove it and save afresh.
+        crate::log(&format!("keychain: replacing {account}: {first}"));
+        let _ = e.delete_credential();
+        e.set_password(secret).map_err(|e| anyhow!(e))?;
+    }
     held(|h| h.insert(account.to_string(), Some(secret.to_string())));
     Ok(())
 }
@@ -96,7 +118,15 @@ pub fn kept(account: &str) -> Option<String> {
     // The lock is held through the read, so two first reads at launch make one prompt, not two.
     held(|h| {
         h.entry(account.to_string())
-            .or_insert_with(|| keyring::Entry::new(SERVICE, account).ok().and_then(|e| e.get_password().ok()))
+            .or_insert_with(|| match keyring::Entry::new(SERVICE, account).and_then(|e| e.get_password()) {
+                Ok(v) => Some(v),
+                Err(keyring::Error::NoEntry) => None,
+                // Left by an older build, or the Keychain is locked: read as none, never a password box.
+                Err(e) => {
+                    crate::log(&format!("keychain: {account} unreadable, signing in afresh: {e}"));
+                    None
+                }
+            })
             .clone()
     })
 }

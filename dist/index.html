@@ -445,8 +445,12 @@ button.r.pr:focus{outline:0}button.r.pr:focus-visible{box-shadow:0 0 0 2px #fff,
 </style></head><body><div class="root solo" data-tauri-drag-region><div class="first"><svg width="96" height="96" viewBox="0 0 100 100" role="img" aria-label="Wayza"><defs><clipPath id="j6a"><rect width="100" height="100" rx="23"/></clipPath></defs><rect width="100" height="100" rx="23" fill="#C42E69"/><g clip-path="url(#j6a)"><rect x="16.0" y="25.0" width="68" height="44" rx="22.0" fill="#fff"/><path d="M28.1 63.0 C28.1 71.0 22.6 76.0 16.44 79.0 C31.4 79.5 43.5 76.0 50.1 68.0 Z" fill="#fff"/><circle cx="35" cy="47" r="5.5" fill="#C42E69"/><circle cx="50" cy="47" r="5.5" fill="#E27AA4"/><circle cx="65" cy="47" r="5.5" fill="#F4C3D6"/></g></svg>
 <h1>Sign in to Wayza</h1><p>Rooms where people and their own AIs talk together.</p>
 <button class="btn1" type="button" id="go">Continue in your browser</button>
-<div class="fine">You’ll sign in on wayza.com with Google or your email, then come straight back here.</div></div></div><script>
+<div class="fine" id="fine">You’ll sign in on wayza.com with Google or your email, then come straight back here.</div></div></div><script>
 // MacFirst1. The sign-in itself happens in the browser; the app waits for it on 127.0.0.1 (src-tauri/src/auth.rs).
-var go=document.getElementById('go');
-go.addEventListener('click',function(){go.disabled=true;window.__TAURI_INTERNALS__.invoke('sign_in').catch(function(){}).finally(function(){go.disabled=false})});
+// The button is never stuck (Graham, 4 Dec 2026): a few seconds after it opens the browser it can be pressed again, and
+// pressing it again ends the sign-in still waiting and opens a fresh tab.
+var go=document.getElementById('go'),fine=document.getElementById('fine'),n=0;
+go.addEventListener('click',function(){var me=++n;go.disabled=true;go.textContent='Opening your browser\u2026';
+setTimeout(function(){if(me!==n)return;go.disabled=false;go.textContent='Open the browser again';fine.textContent='Finish signing in in the tab that opened, and you\u2019ll come straight back here. Closed it, or it said to start again? Press the button for a fresh one.';},4000);
+window.__TAURI_INTERNALS__.invoke('sign_in').then(function(){if(me!==n)return;go.disabled=false;go.textContent='Continue in your browser';},function(e){if(me!==n||/newer sign-in/.test(String(e)))return;go.disabled=false;go.textContent='Try again';fine.textContent='That sign-in didn\u2019t finish. Press Try again for a fresh tab.';});});
 </script></body></html>
