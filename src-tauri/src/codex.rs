@@ -266,18 +266,30 @@ const QUEUE_TURN_SECS: u64 = 20 * 60;
 // with its turn_id (proved on the MacBook Pro, 5 Dec 2026: answered in 4 s). Queued words are text only.
 pub async fn queue_own(bin: &Path, chat: &crate::cxchat::Chat, words: &str) -> Result<Run> {
     let before = crate::cxchat::lines(&chat.file).len();
-    let out = Command::new(bin)
+    // No pipes: `codex queue` can leave a helper running that would hold a pipe open, and waiting for its output then
+    // never ends (0.1.18 on Graham's MacBook Pro, 5 Dec 2026: the answer came in 3 s and was never read). Its errors go
+    // to a file instead, and the command itself gets 60 seconds.
+    let err_file = std::env::temp_dir().join(format!("wayza-cx-queue-{}.txt", std::process::id()));
+    let mut child = Command::new(bin)
         .args(["queue", "--thread", &chat.id, "--message", words])
         .env_remove("OPENAI_API_KEY")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&err_file).map(Stdio::from).unwrap_or(Stdio::null()))
         .kill_on_drop(true)
-        .output()
-        .await?;
-    if !out.status.success() {
-        let e = String::from_utf8_lossy(&out.stderr);
-        bail!("Codex stopped: {}", e.lines().filter(|l| !l.starts_with("WARNING")).last().unwrap_or("").trim());
+        .spawn()?;
+    let status = match tokio::time::timeout(std::time::Duration::from_secs(60), child.wait()).await {
+        Ok(s) => s?,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = std::fs::remove_file(&err_file);
+            bail!("Codex stopped: its queue didn't answer.");
+        }
+    };
+    let err = std::fs::read_to_string(&err_file).unwrap_or_default();
+    let _ = std::fs::remove_file(&err_file);
+    if !status.success() {
+        bail!("Codex stopped: {}", err.lines().filter(|l| !l.starts_with("WARNING")).last().unwrap_or("").trim());
     }
     let head: String = words.chars().take(200).collect();
     let started = std::time::Instant::now();
