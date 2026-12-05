@@ -4,7 +4,7 @@
 // gets only the title of the one you pick; the id and folder stay in the app's own state on this Mac.
 //
 // What Codex keeps (openai/codex codex-rs/rollout, checked 4 Dec 2026): each chat is a rollout file under
-// sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl whose first line is its session_meta (id, cwd, originator); names you
+// sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl (or .jsonl.zst, compressed) whose first line is its session_meta (id, cwd, originator); names you
 // gave chats are appended to session_index.jsonl ({id, thread_name, updated_at}, newest wins); history.jsonl has your
 // messages ({session_id, ts, text}).
 
@@ -41,7 +41,7 @@ fn rollouts(dir: &Path, out: &mut Vec<(SystemTime, PathBuf)>, depth: u8) {
         let p = e.path();
         if p.is_dir() && depth < 3 {
             rollouts(&p, out, depth + 1);
-        } else if p.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with("rollout-") && n.ends_with(".jsonl")).unwrap_or(false) {
+        } else if p.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with("rollout-") && (n.ends_with(".jsonl") || n.ends_with(".jsonl.zst"))).unwrap_or(false) {
             if let Ok(m) = e.metadata().and_then(|m| m.modified()) {
                 out.push((m, p));
             }
@@ -51,11 +51,18 @@ fn rollouts(dir: &Path, out: &mut Vec<(SystemTime, PathBuf)>, depth: u8) {
 
 // The first line of a rollout: its id, folder and which program started it. A session_meta line carries the base
 // instructions, so it can be long: up to 4 MB of it is read.
+// Codex can keep a chat compressed (rollout-….jsonl.zst, its local_thread_store_compression setting): most of Graham's
+// were, 5 Dec 2026, so the page listed hardly any. Those are read through a zstd decoder.
 fn meta(file: &Path) -> Option<(String, String, String)> {
     use std::io::Read as _;
     let f = std::fs::File::open(file).ok()?;
+    let r: Box<dyn std::io::Read> = if file.extension().map(|e| e == "zst").unwrap_or(false) {
+        Box::new(ruzstd::decoding::StreamingDecoder::new(f).ok()?)
+    } else {
+        Box::new(f)
+    };
     let mut b = Vec::new();
-    BufReader::new(f.take(4 << 20)).read_until(b'\n', &mut b).ok()?;
+    BufReader::new(r.take(4 << 20)).read_until(b'\n', &mut b).ok()?;
     let v: Value = serde_json::from_slice(&b).ok()?;
     let p = if v["type"] == "session_meta" { &v["payload"] } else { &v };
     let id = p["id"].as_str()?.to_string();
@@ -164,10 +171,16 @@ mod tests {
         write("aaa", "codex_desktop");
         write("bbb", "codex_cli_rs");
         write("ccc", "codex_exec");
+        let z = format!("{{\"timestamp\":\"x\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"zzz\",\"cwd\":\"/Users/g/zipped\",\"originator\":\"codex_desktop\"}}}}\n{{\"type\":\"event_msg\"}}\n");
+        std::fs::write(day.join("rollout-2026-12-03T10-00-00-zzz.jsonl.zst"), ruzstd::encoding::compress_to_vec(z.as_bytes(), ruzstd::encoding::CompressionLevel::Fastest)).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(86_400);
+        std::fs::File::options().write(true).open(day.join("rollout-2026-12-03T10-00-00-zzz.jsonl.zst")).unwrap().set_modified(old).unwrap();
         std::fs::write(d.join("session_index.jsonl"), "{\"id\":\"aaa\",\"thread_name\":\"Old name\",\"updated_at\":\"x\"}\n{\"id\":\"aaa\",\"thread_name\":\"Wayza release walks\",\"updated_at\":\"y\"}\n").unwrap();
         std::fs::write(d.join("history.jsonl"), "{\"session_id\":\"bbb\",\"ts\":1,\"text\":\"Fix the   sign-in page please\"}\n").unwrap();
         let l = list(&d);
-        assert_eq!(l.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["bbb", "aaa"]);
+        assert_eq!(l.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["bbb", "aaa", "zzz"]);
+        assert_eq!(l[2].cwd, "/Users/g/zipped", "a compressed chat is read too");
+        assert_eq!(find(&d, "zzz").map(|c| c.cwd), Some("/Users/g/zipped".to_string()));
         assert_eq!(l[0].title, "Fix the sign-in page please");
         assert_eq!(l[1].title, "Wayza release walks");
         assert_eq!(l[1].cwd, "/Users/g/code/wayza");
