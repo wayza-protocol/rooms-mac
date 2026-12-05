@@ -33,6 +33,8 @@ pub struct Chat {
     pub cwd: String,
     pub file: PathBuf,
     pub used: SystemTime,
+    // Which program made it: "Codex Desktop" for a chat made in the ChatGPT app's Codex.
+    pub origin: String,
 }
 
 fn rollouts(dir: &Path, out: &mut Vec<(SystemTime, PathBuf)>, depth: u8) {
@@ -119,7 +121,7 @@ pub fn list(home: &Path) -> Vec<Chat> {
             continue;
         }
         let title = named.get(&id).cloned().or_else(|| first.get(&id).map(|t| short(t, 60))).unwrap_or_else(|| "Untitled chat".into());
-        out.push(Chat { id, title, cwd, file, used });
+        out.push(Chat { id, title, cwd, file, used, origin });
     }
     out
 }
@@ -133,10 +135,10 @@ pub fn find(home: &Path, id: &str) -> Option<Chat> {
         if !file.file_name().and_then(|n| n.to_str()).map(|n| n.contains(id)).unwrap_or(false) {
             continue;
         }
-        let Some((fid, cwd, _)) = meta(&file) else { continue };
+        let Some((fid, cwd, origin)) = meta(&file) else { continue };
         if fid == id {
             let title = named.get(id).cloned().unwrap_or_default();
-            return Some(Chat { id: fid, title, cwd, file, used });
+            return Some(Chat { id: fid, title, cwd, file, used, origin });
         }
     }
     None
@@ -149,6 +151,46 @@ pub fn busy(chat: &Chat, ours_until: Option<SystemTime>) -> bool {
     }
     SystemTime::now().duration_since(m).map(|d| d.as_secs() < BUSY_SECS).unwrap_or(true)
 }
+// A chat made in the ChatGPT app's Codex. While that app is open it holds the chat as its one writer, so `codex exec
+// resume` is refused ("already has an active writer", 5 Dec 2026) and a turn goes in through Codex's queue instead.
+pub fn in_app(chat: &Chat) -> bool {
+    chat.origin.to_lowercase().contains("desktop")
+}
+
+// Every line of a rollout, compressed or not.
+pub fn lines(file: &Path) -> Vec<String> {
+    let Ok(f) = std::fs::File::open(file) else { return Vec::new() };
+    let r: Box<dyn std::io::Read> = if file.extension().map(|e| e == "zst").unwrap_or(false) {
+        match ruzstd::decoding::StreamingDecoder::new(f) {
+            Ok(d) => Box::new(d),
+            Err(_) => return Vec::new(),
+        }
+    } else {
+        Box::new(f)
+    };
+    BufReader::new(r).lines().map_while(Result::ok).collect()
+}
+
+// What the chat itself may do on this Mac, from its newest turn_context: "read", "files" or "all", as on the setup page.
+// A turn sent through the queue runs with the chat's own settings in the ChatGPT app, never Wayza's, so this is checked
+// before each one.
+pub fn access_of(lines: &[String]) -> Option<&'static str> {
+    lines.iter().rev().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| v["type"] == "turn_context").map(|v| {
+        match v["payload"]["sandbox_policy"]["type"].as_str() {
+            Some("read-only") => "read",
+            Some("workspace-write") => "files",
+            _ => "all",
+        }
+    })
+}
+pub fn access_rank(a: &str) -> u8 {
+    match a {
+        "read" => 0,
+        "files" => 1,
+        _ => 2,
+    }
+}
+
 // "~/code/wayza" for the page.
 pub fn tilde(p: &str) -> String {
     let h = std::env::var("HOME").unwrap_or_default();
@@ -188,6 +230,16 @@ mod tests {
         assert!(busy(&c, None), "just written: in use");
         assert!(!busy(&c, Some(SystemTime::now())), "written by our own run: not in use");
         let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn access_from_the_newest_turn_context() {
+        let l = |t: &str| format!("{{\"type\":\"turn_context\",\"payload\":{{\"sandbox_policy\":{{\"type\":\"{t}\"}}}}}}");
+        assert_eq!(access_of(&[]), None);
+        assert_eq!(access_of(&[l("read-only")]), Some("read"));
+        assert_eq!(access_of(&[l("read-only"), "{}".into(), l("danger-full-access")]), Some("all"));
+        assert_eq!(access_of(&[l("workspace-write")]), Some("files"));
+        assert_eq!(access_of(&[l("external-sandbox")]), Some("all"));
+        assert!(access_rank("all") > access_rank("read"));
     }
     #[test]
     fn short_titles() {
