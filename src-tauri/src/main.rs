@@ -145,6 +145,7 @@ struct App {
     shown: Mutex<Option<String>>, // the room open in the window, as the page last said
     asking: std::sync::atomic::AtomicBool, // a "My computer too" dialog is up (ask.rs): one at a time
     cx_ran: Mutex<HashMap<String, std::time::SystemTime>>, // when each Codex chat AI's own last run ended (cxchat::busy)
+    cx_busy: Mutex<std::collections::HashSet<String>>, // Codex chat AIs with a turn running now: one at a time each (5 Dec 2026)
 }
 type Shared = Arc<App>;
 
@@ -2272,6 +2273,19 @@ fn ask_from_owner(m: &Value, owner_addr: &str) -> bool {
 }
 
 async fn cx_turn(app: &Shared, room: &str, ai: &str, key: &str, cc: &CxLocal, side: bool, prompt: &str, images: &[claude::Image], owner: &str, owner_addr: &str, my_name: &str, ask_id: &Option<String>, upto: &Option<String>, let_job: Option<&str>) -> Result<()> {
+    // One turn at a time for each Codex chat AI. Two retry timers for the same ask both started one at 11:11Z on 5 Dec
+    // 2026, so the same job ran twice in the chat and one answer was posted twice. The turn already running answers it.
+    if !app.cx_busy.lock().unwrap().insert(ai.to_string()) {
+        log(&format!("{ai}: its Codex chat already has a turn running, so this one isn't started again"));
+        return Ok(());
+    }
+    struct Done<'a>(&'a Shared, String);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.cx_busy.lock().unwrap().remove(&self.1);
+        }
+    }
+    let _done = Done(app, ai.to_string());
     let home = cxchat::user_home();
     let say = |text: String| async move {
         if side {
@@ -2526,6 +2540,7 @@ fn main() {
                 shown: Mutex::new(None),
                 asking: std::sync::atomic::AtomicBool::new(false),
                 cx_ran: Mutex::new(HashMap::new()),
+                cx_busy: Mutex::new(std::collections::HashSet::new()),
             });
             app.save();
             // Where the app found each maker's program, so a "not on this computer" can be traced from the log.

@@ -265,6 +265,9 @@ const QUEUE_TURN_SECS: u64 = 20 * 60;
 // chat's rollout: the task_started whose turn_trigger is "queue" after the lines seen before, then the task_complete
 // with its turn_id (proved on the MacBook Pro, 5 Dec 2026: answered in 4 s). Queued words are text only.
 pub async fn queue_own(bin: &Path, chat: &crate::cxchat::Chat, words: &str) -> Result<Run> {
+    // A mark of its own at the end, so the answer is read from this turn and never from another with the same words.
+    let mark = format!("(Wayza turn {:x}{:x})", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let words = &format!("{words}\n\n{mark}");
     let before = crate::cxchat::lines(&chat.file).len();
     let out = Command::new(bin)
         .args(["queue", "--thread", &chat.id, "--message", words])
@@ -279,7 +282,7 @@ pub async fn queue_own(bin: &Path, chat: &crate::cxchat::Chat, words: &str) -> R
         let e = String::from_utf8_lossy(&out.stderr);
         bail!("Codex stopped: {}", e.lines().filter(|l| !l.starts_with("WARNING")).last().unwrap_or("").trim());
     }
-    let head: String = words.chars().take(200).collect();
+    let head = mark.clone();
     let started = std::time::Instant::now();
     let mut turn: Option<String> = None;
     loop {
@@ -299,7 +302,7 @@ pub async fn queue_own(bin: &Path, chat: &crate::cxchat::Chat, words: &str) -> R
 }
 
 // From the lines a queued turn added: its answer once done, an error if it stopped, or None while it runs. `turn` keeps
-// the turn found so far: a queued task_started whose user message begins with our words.
+// the turn found so far: a queued task_started whose user message holds our turn's own mark.
 pub fn queued_answer(lines: &[String], head: &str, turn: &mut Option<String>) -> Option<Result<Run>> {
     let mut pending: Option<String> = None;
     for l in lines {
@@ -314,8 +317,7 @@ pub fn queued_answer(lines: &[String], head: &str, turn: &mut Option<String>) ->
             }
             Some("item_completed") if turn.is_none() && pending.is_some() && p["item"]["type"] == "UserMessage" => {
                 let text = p["item"]["content"][0]["text"].as_str().unwrap_or("");
-                let h = head.trim();
-                if text.trim_start().starts_with(h) || h.starts_with(text.trim()) && !text.trim().is_empty() {
+                if text.contains(head.trim()) {
                     *turn = pending.take();
                 } else {
                     pending = None;
@@ -379,7 +381,7 @@ mod tests {
     use super::*;
     #[test]
     fn reads_a_queued_answer() {
-        let words = "From Wayza: are you there?";
+        let words = "(Wayza turn 1f)";
         let ev = |p: &str| format!("{{\"type\":\"event_msg\",\"payload\":{p}}}");
         let other = vec![
             ev(r#"{"type":"task_started","turn_id":"a","turn_attribution":{"turn_trigger":"queue"}}"#),
@@ -392,7 +394,7 @@ mod tests {
         ours.extend([
             ev(r#"{"type":"task_started","turn_id":"b","turn_attribution":{"turn_trigger":"queue"}}"#),
             "{\"type\":\"turn_context\",\"payload\":{}}".to_string(),
-            ev(r#"{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"From Wayza: are you there?"}]}}"#),
+            ev(r#"{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"From Wayza: are you there?\\n\\n(Wayza turn 1f)"}]}}"#),
         ]);
         let mut t = None;
         assert!(queued_answer(&ours, words, &mut t).is_none());
