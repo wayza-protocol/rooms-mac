@@ -184,8 +184,71 @@ pub async fn run(path: &str, home: &Path, cwd: &PathBuf, system: &str, prompt: &
     out
 }
 
+// One turn in the person's own Codex chat (cxchat.rs; wayza.com codex-chats.js, boards C1-C9): their own Codex home and
+// setup, the chat's own folder, and the access they chose in this app: read (read-only), files (workspace-write: the
+// chat's folder) or all (danger-full-access). Only ever for their own asks: wayza.com gives this AI no other turn, and
+// main.rs checks the ask is theirs again. `resume` carries on that chat, so it answers with its own history. Photos go
+// in as files in a folder of the app's own, never the chat's.
+pub async fn run_own(path: &str, home: &Path, cwd: &Path, tmp: &Path, system: &str, prompt: &str, images: &[Image], access: &str, room: Option<Room<'_>>, chat: &str) -> Result<Run> {
+    let Some(bin) = find(path) else { bail!("Codex isn't on this computer.") };
+    if !cwd.is_dir() {
+        bail!("The folder of your Codex chat isn't on this Mac any more.");
+    }
+    std::fs::create_dir_all(tmp)?;
+    let mut cmd = Command::new(&bin);
+    cmd.current_dir(cwd).env("PATH", path).env("CODEX_HOME", home).env_remove("OPENAI_API_KEY");
+    cmd.args(["exec", "--json", "--skip-git-repo-check", "-C"]).arg(cwd);
+    cmd.args(["-s", match access { "all" => "danger-full-access", "files" => "workspace-write", _ => "read-only" }]);
+    cmd.args(["-c", "approval_policy=\"never\""]);
+    if let Some(r) = &room {
+        cmd.env("WAYZA_ROOM_PASS", r.pass);
+        cmd.args(["-c", &format!("mcp_servers.wayza-room.url={}", toml(&r.url))]);
+        cmd.args(["-c", "mcp_servers.wayza-room.bearer_token_env_var=\"WAYZA_ROOM_PASS\""]);
+        cmd.args(["-c", &format!("mcp_servers.wayza-room.enabled_tools=[{}]", ROOM_TOOLS.iter().map(|t| toml(t)).collect::<Vec<_>>().join(","))]);
+    }
+    cmd.args(["-c", &format!("developer_instructions={}", toml(system))]);
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut words = String::from(prompt);
+    for (n, i) in images.iter().enumerate() {
+        match i.media_type.as_str() {
+            "text/plain" => words.push_str(&format!("\n\nThe file {} (JSON name), as sent:\n{}", serde_json::to_string(&i.name).unwrap_or_default(), i.data)),
+            "application/pdf" => words.push_str(&format!("\n\n(The PDF {} was sent too; you can't open PDFs from Wayza yet, so say so if it matters.)", serde_json::to_string(&i.name).unwrap_or_default())),
+            t => {
+                use base64::Engine as _;
+                let ext = t.rsplit('/').next().unwrap_or("png");
+                let f = tmp.join(format!("photo-{}-{n}.{ext}", std::process::id()));
+                if let Ok(b) = base64::engine::general_purpose::STANDARD.decode(&i.data) {
+                    if std::fs::write(&f, b).is_ok() {
+                        files.push(f);
+                    }
+                }
+            }
+        }
+    }
+    cmd.args(["resume", chat]);
+    for f in &files {
+        cmd.arg("-i").arg(f);
+    }
+    cmd.arg("--").arg(words).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let out = run_child(cmd).await;
+    for f in files {
+        let _ = std::fs::remove_file(f);
+    }
+    out
+}
+
 async fn run_child(mut cmd: Command) -> Result<Run> {
     let mut child = cmd.spawn()?;
+    // stderr is read alongside stdout: a person's own chat loads their own MCP servers, which can write more than a pipe
+    // holds, and Codex would stall writing it while this waits on stdout.
+    let err_task = child.stderr.take().map(|mut e| {
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut b = Vec::new();
+            let _ = e.read_to_end(&mut b).await;
+            String::from_utf8_lossy(&b).into_owned()
+        })
+    });
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let (mut text, mut session, mut failed): (Option<String>, Option<String>, Option<String>) = (None, None, None);
     while let Some(line) = lines.next_line().await? {
@@ -199,11 +262,7 @@ async fn run_child(mut cmd: Command) -> Result<Run> {
         }
     }
     let status = child.wait().await?;
-    let mut err = String::new();
-    if let Some(mut e) = child.stderr.take() {
-        use tokio::io::AsyncReadExt;
-        let _ = e.read_to_string(&mut err).await;
-    }
+    let err = match err_task { Some(t) => t.await.unwrap_or_default(), None => String::new() };
     let why = failed.clone().unwrap_or_default() + " " + err.lines().filter(|l| !l.starts_with("WARNING")).last().unwrap_or("");
     // Its ChatGPT sign-in for rooms has ended: the room shows it signed out (MacSignedOutCodex1).
     if text.is_none() && (why.contains("401") || why.contains("Unauthorized") || why.to_lowercase().contains("not logged in") || why.contains("codex login")) {
