@@ -687,7 +687,7 @@ async fn sync_ais(app: &Shared) {
     let mut s = app.saved.lock().unwrap();
     // An AI that answers from a Codex chat runs only on the computer it was set up on, and only once this Mac still has
     // that chat picked. Turned off on wayza.com (from any page): forgotten here too.
-    let mac = app.mac_id();
+    let mac = s.mac.clone(); // not app.mac_id(): that takes this same lock, and the app froze (0.1.14, 5 Dec 2026)
     let on: std::collections::HashSet<String> = all.iter().filter(|a| a["codex_chat"]["computer"] == json!(mac)).filter_map(|a| a["address"].as_str().map(str::to_string)).collect();
     s.cx.retain(|a, _| on.contains(a));
     for a in all {
