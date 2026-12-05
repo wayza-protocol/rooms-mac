@@ -2275,9 +2275,21 @@ fn ask_from_owner(m: &Value, owner_addr: &str) -> bool {
 async fn cx_turn(app: &Shared, room: &str, ai: &str, key: &str, cc: &CxLocal, side: bool, prompt: &str, images: &[claude::Image], owner: &str, owner_addr: &str, my_name: &str, ask_id: &Option<String>, upto: &Option<String>, let_job: Option<&str>) -> Result<()> {
     // One turn at a time for each Codex chat AI. Two retry timers for the same ask both started one at 11:11Z on 5 Dec
     // 2026, so the same job ran twice in the chat and one answer was posted twice. The turn already running answers it.
-    if !app.cx_busy.lock().unwrap().insert(ai.to_string()) {
-        log(&format!("{ai}: its Codex chat already has a turn running, so this one isn't started again"));
-        return Ok(());
+    // An ask while its chat runs another turn waits for that turn and then runs, keeping its claim (wayza.com stops a
+    // second claim on the same ask, #749). It was dropped until the next catch-up, 4 minutes late (5 Dec 2026 12:27Z).
+    // After 9 minutes the turn goes back to wayza.com, before its 10-minute hold runs out, and is offered again.
+    let mut waited_s = 0u64;
+    while !app.cx_busy.lock().unwrap().insert(ai.to_string()) {
+        if waited_s == 0 {
+            log(&format!("{ai}: its Codex chat is running another turn, the ask in {room} waits for it"));
+        }
+        if waited_s >= 540 {
+            log(&format!("{ai}: still busy after 9 minutes, the ask in {room} goes back to wayza.com"));
+            let _ = app.api.delete(&format!("/rooms/{}/turn", enc(room)), key).await;
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        waited_s += 2;
     }
     struct Done<'a>(&'a Shared, String);
     impl Drop for Done<'_> {
