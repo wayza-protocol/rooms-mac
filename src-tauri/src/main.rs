@@ -1566,6 +1566,9 @@ async fn badge(h: &AppHandle, app: &Shared) {
     }
     if let Some(w) = window(h) {
         let _ = w.set_badge_count(if n > 0 { Some(n as i64) } else { None });
+        // The same number on the page's Rooms tab (wayza-server app-bar.js __wzCount), so the bar and the Dock agree
+        // without the page loading again (Graham, 5 Dec 2026).
+        let _ = w.eval(&format!("window.__wzCount&&window.__wzCount('rooms',{n})"));
     }
 }
 
