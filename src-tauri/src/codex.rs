@@ -237,6 +237,103 @@ pub async fn run_own(path: &str, home: &Path, cwd: &Path, tmp: &Path, system: &s
     out
 }
 
+// The Codex inside the ChatGPT app, and whether that app is open now: its app-server runs from there
+// (ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex … app-server, seen 5 Dec 2026).
+pub fn app_codex() -> Option<PathBuf> {
+    let h = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    [PathBuf::from("/Applications"), h.join("Applications")]
+        .into_iter()
+        .map(|a| a.join("ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"))
+        .find(|p| p.is_file())
+}
+pub fn app_open() -> bool {
+    std::process::Command::new("/usr/bin/pgrep")
+        .args(["-f", "ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex.* app-server"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+// How long a queued turn may take once the ChatGPT app has started it, and how long the app has to start it.
+const QUEUE_START_SECS: u64 = 90;
+const QUEUE_TURN_SECS: u64 = 20 * 60;
+
+// One turn in a chat the ChatGPT app holds open: `codex queue` hands it the words (Codex's own queue, ~/.codex
+// queue_1.sqlite), the app's Codex runs the turn with that chat's own settings, and the answer is read back from the
+// chat's rollout: the task_started whose turn_trigger is "queue" after the lines seen before, then the task_complete
+// with its turn_id (proved on the MacBook Pro, 5 Dec 2026: answered in 4 s). Queued words are text only.
+pub async fn queue_own(bin: &Path, chat: &crate::cxchat::Chat, words: &str) -> Result<Run> {
+    let before = crate::cxchat::lines(&chat.file).len();
+    let out = Command::new(bin)
+        .args(["queue", "--thread", &chat.id, "--message", words])
+        .env_remove("OPENAI_API_KEY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    if !out.status.success() {
+        let e = String::from_utf8_lossy(&out.stderr);
+        bail!("Codex stopped: {}", e.lines().filter(|l| !l.starts_with("WARNING")).last().unwrap_or("").trim());
+    }
+    let head: String = words.chars().take(200).collect();
+    let started = std::time::Instant::now();
+    let mut turn: Option<String> = None;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let lines = crate::cxchat::lines(&chat.file);
+        if let Some(r) = queued_answer(&lines[before.min(lines.len())..], &head, &mut turn) {
+            return r;
+        }
+        let secs = started.elapsed().as_secs();
+        if turn.is_none() && secs > QUEUE_START_SECS {
+            bail!("The ChatGPT app didn't start my turn.");
+        }
+        if secs > QUEUE_START_SECS + QUEUE_TURN_SECS {
+            bail!("Codex stopped: no answer after 20 minutes.");
+        }
+    }
+}
+
+// From the lines a queued turn added: its answer once done, an error if it stopped, or None while it runs. `turn` keeps
+// the turn found so far: a queued task_started whose user message begins with our words.
+pub fn queued_answer(lines: &[String], head: &str, turn: &mut Option<String>) -> Option<Result<Run>> {
+    let mut pending: Option<String> = None;
+    for l in lines {
+        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+        let p = &v["payload"];
+        if v["type"] != "event_msg" {
+            continue;
+        }
+        match p["type"].as_str() {
+            Some("task_started") if turn.is_none() && p["turn_attribution"]["turn_trigger"] == "queue" => {
+                pending = p["turn_id"].as_str().map(str::to_string);
+            }
+            Some("item_completed") if turn.is_none() && pending.is_some() && p["item"]["type"] == "UserMessage" => {
+                let text = p["item"]["content"][0]["text"].as_str().unwrap_or("");
+                let h = head.trim();
+                if text.trim_start().starts_with(h) || h.starts_with(text.trim()) && !text.trim().is_empty() {
+                    *turn = pending.take();
+                } else {
+                    pending = None;
+                }
+            }
+            Some("task_complete") if turn.is_some() && p["turn_id"].as_str() == turn.as_deref() => {
+                let text = p["last_agent_message"].as_str().unwrap_or("").trim().to_string();
+                return Some(Ok(Run { text, session: None }));
+            }
+            Some("turn_aborted") if turn.is_some() && (p["turn_id"].is_null() || p["turn_id"].as_str() == turn.as_deref()) => {
+                return Some(Err(anyhow::anyhow!("Codex stopped: the turn was stopped in the ChatGPT app.")));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 async fn run_child(mut cmd: Command) -> Result<Run> {
     let mut child = cmd.spawn()?;
     // stderr is read alongside stdout: a person's own chat loads their own MCP servers, which can write more than a pipe
@@ -280,6 +377,34 @@ async fn run_child(mut cmd: Command) -> Result<Run> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reads_a_queued_answer() {
+        let words = "From Wayza: are you there?";
+        let ev = |p: &str| format!("{{\"type\":\"event_msg\",\"payload\":{p}}}");
+        let other = vec![
+            ev(r#"{"type":"task_started","turn_id":"a","turn_attribution":{"turn_trigger":"queue"}}"#),
+            ev(r#"{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"someone else's"}]}}"#),
+            ev(r#"{"type":"task_complete","turn_id":"a","last_agent_message":"not ours"}"#),
+        ];
+        let mut t = None;
+        assert!(queued_answer(&other, words, &mut t).is_none());
+        let mut ours = other.clone();
+        ours.extend([
+            ev(r#"{"type":"task_started","turn_id":"b","turn_attribution":{"turn_trigger":"queue"}}"#),
+            "{\"type\":\"turn_context\",\"payload\":{}}".to_string(),
+            ev(r#"{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"From Wayza: are you there?"}]}}"#),
+        ]);
+        let mut t = None;
+        assert!(queued_answer(&ours, words, &mut t).is_none());
+        assert_eq!(t.as_deref(), Some("b"));
+        ours.push(ev(r#"{"type":"task_complete","turn_id":"b","last_agent_message":" Yes. "}"#));
+        let mut t = None;
+        assert_eq!(queued_answer(&ours, words, &mut t).unwrap().unwrap().text, "Yes.");
+        let mut stopped = ours[..6].to_vec();
+        stopped.push(ev(r#"{"type":"turn_aborted","turn_id":"b"}"#));
+        let mut t = None;
+        assert!(queued_answer(&stopped, words, &mut t).unwrap().is_err());
+    }
     #[test]
     fn toml_strings_escape() {
         assert_eq!(toml("a\"b\nc"), "\"a\\\"b\\nc\"");
