@@ -1270,7 +1270,10 @@ fn in_window(path: &str) -> bool {
             || ["/settings/photo", "/settings/turned-away", "/settings/me.json"].contains(&p)
             || (!p[10..].contains('/') && ACCOUNT_TABS.contains(&&p[10..]))
             // Each AI's own page (the new setup pages, 4 Dec 2026): Your AIs opens one AI at a time.
-            || (p.starts_with("/settings/ais/") && !p[14..].is_empty() && !p[14..].contains('/'));
+            || (p.starts_with("/settings/ais/") && !p[14..].is_empty() && !p[14..].contains('/'))
+            // Its "Let it answer any time" page: picking your own Codex chat happens only here, in the window, which can
+            // list this Mac's chats (wayza.com answer-pages.js CODEX_APP_SCRIPT). In a browser it can't (5 Dec 2026).
+            || (p.starts_with("/settings/ais/") && p.ends_with("/answer") && p[14..].matches('/').count() == 1 && p.len() > 21);
     }
     // Anything else on wayza.me: Home, Chats, Rooms, Places, a place or a passport. A wayza.me page the window can't use
     // answers with a way back, and wayza.com's pages (help, docs) open in your web browser as before.
@@ -2568,12 +2571,12 @@ mod tests {
     #[test]
     fn wayza_me_pages_stay_in_the_window() {
         for p in ["/", "/chats", "/chats/priya", "/chats/new", "/places", "/places/new", "/nowai", "/nowai/t/abc", "/graham", "/graham/ai-2",
-            "/settings", "/settings/reach", "/settings/security", "/settings/photo", "/settings/share", "/settings/record", "/settings/ais/ai-2",
+            "/settings", "/settings/reach", "/settings/security", "/settings/photo", "/settings/share", "/settings/record", "/settings/ais/ai-2", "/settings/ais/ai-2/answer",
             "/doors", "/doors/front", "/rooms", "/rooms/room_1", "/join/abc", "/records/x",
             "/rooms/mac/enter", "/signout"] {
             assert!(in_window(p), "{p}");
         }
-        for p in ["/settings/delete", "/settings/agent-claim", "/settings/claim/abc", "/settings/stats", "/settings/notify", "/settings/ais/ai-2/answer",
+        for p in ["/settings/delete", "/settings/agent-claim", "/settings/claim/abc", "/settings/stats", "/settings/notify", "/settings/ais/ai-2/answer/x", "/settings/ais//answer",
             "/rooms/mac/signin", "/rooms/mac/bring", "/settings/somewhere-new", "/.well-known/x", "/cdn-cgi/rum", "/signin/handoff"] {
             assert!(!in_window(p), "{p}");
         }
