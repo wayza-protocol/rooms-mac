@@ -256,9 +256,13 @@ pub fn app_open() -> bool {
         .unwrap_or(false)
 }
 
-// How long a queued turn may take once the ChatGPT app has started it, and how long the app has to start it.
+// How long the ChatGPT app has to start a queued turn once nothing else runs in that chat, how long a turn may go with
+// nothing new written before it counts as stalled, and the longest a queued turn may take in all. A job card's turn can
+// run for an hour (6 Dec 2026: Codex QA's 36-walk list ran past the old 20-minute cap, the app let go of the chat while
+// that turn still ran, queued the next job behind it, and 90 s later said the ChatGPT app didn't pick it up).
 const QUEUE_START_SECS: u64 = 90;
 const QUEUE_TURN_SECS: u64 = 20 * 60;
+const QUEUE_MAX_SECS: u64 = 4 * 60 * 60;
 
 // One turn in a chat the ChatGPT app holds open: `codex queue` hands it the words (Codex's own queue, ~/.codex
 // queue_1.sqlite), the app's Codex runs the turn with that chat's own settings, and the answer is read back from the
@@ -284,25 +288,61 @@ pub async fn queue_own(bin: &Path, chat: &crate::cxchat::Chat, words: &str) -> R
     }
     let head = mark.clone();
     let started = std::time::Instant::now();
+    let mut free_since = std::time::Instant::now();
+    let mut moved_at = std::time::Instant::now();
+    let mut seen = before;
     let mut turn: Option<String> = None;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         let lines = crate::cxchat::lines(&chat.file);
+        if lines.len() != seen {
+            seen = lines.len();
+            moved_at = std::time::Instant::now();
+        }
         if let Some(r) = queued_answer(&lines[before.min(lines.len())..], &head, &mut turn) {
             return r;
         }
-        let secs = started.elapsed().as_secs();
-        if turn.is_none() && secs > QUEUE_START_SECS {
+        // Another turn still running in this chat (a long job, or the person's own) goes first: ours waits behind it in
+        // Codex's queue, and the 90 s to start count only from when that chat is free.
+        if turn.is_none() && turn_open(&lines) {
+            free_since = std::time::Instant::now();
+        }
+        if turn.is_none() && free_since.elapsed().as_secs() > QUEUE_START_SECS {
             bail!("The ChatGPT app didn't start my turn.");
         }
-        if secs > QUEUE_START_SECS + QUEUE_TURN_SECS {
-            bail!("Codex stopped: no answer after 20 minutes.");
+        if moved_at.elapsed().as_secs() > QUEUE_TURN_SECS {
+            bail!("Codex stopped: nothing new in 20 minutes.");
+        }
+        if started.elapsed().as_secs() > QUEUE_MAX_SECS {
+            bail!("Codex stopped: no answer after 4 hours.");
         }
     }
 }
 
 // From the lines a queued turn added: its answer once done, an error if it stopped, or None while it runs. `turn` keeps
 // the turn found so far: a queued task_started whose user message holds our turn's own mark.
+// A turn started in this chat that hasn't ended yet: the last task_started with no task_complete or turn_aborted after it.
+pub fn turn_open(lines: &[String]) -> bool {
+    let mut open: Option<String> = None;
+    for l in lines {
+        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+        if v["type"] != "event_msg" {
+            continue;
+        }
+        let p = &v["payload"];
+        match p["type"].as_str() {
+            Some("task_started") => open = Some(p["turn_id"].as_str().unwrap_or("").to_string()),
+            Some("task_complete") | Some("turn_aborted") => {
+                let id = p["turn_id"].as_str();
+                if id.is_none() || id == open.as_deref() {
+                    open = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    open.is_some()
+}
 pub fn queued_answer(lines: &[String], head: &str, turn: &mut Option<String>) -> Option<Result<Run>> {
     let mut pending: Option<String> = None;
     for l in lines {
@@ -406,6 +446,18 @@ mod tests {
         stopped.push(ev(r#"{"type":"turn_aborted","turn_id":"b"}"#));
         let mut t = None;
         assert!(queued_answer(&stopped, words, &mut t).unwrap().is_err());
+    }
+    #[test]
+    fn sees_a_turn_still_running() {
+        let ev = |p: &str| format!("{{\"type\":\"event_msg\",\"payload\":{p}}}");
+        let mut l = vec![ev(r#"{"type":"task_started","turn_id":"a","turn_attribution":{"turn_trigger":"queue"}}"#)];
+        assert!(turn_open(&l), "a job's long turn still running");
+        l.push(ev(r#"{"type":"task_complete","turn_id":"a","last_agent_message":"done"}"#));
+        assert!(!turn_open(&l), "ended");
+        l.push(ev(r#"{"type":"task_started","turn_id":"b"}"#));
+        assert!(turn_open(&l));
+        l.push(ev(r#"{"type":"turn_aborted","turn_id":null}"#));
+        assert!(!turn_open(&l), "stopped in the app");
     }
     #[test]
     fn toml_strings_escape() {
