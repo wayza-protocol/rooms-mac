@@ -210,7 +210,7 @@ pub enum Tools {
 
 // The room's own tools for this turn (wayza.com's turn pass), as Claude Code calls them. The pass itself is only in the
 // MCP config file, never on the command line, where `ps` would show it.
-pub const ROOM_TOOLS: [&str; 11] = [
+pub const ROOM_TOOLS: [&str; 12] = [
     "mcp__wayza-room__room_read",
     "mcp__wayza-room__room_ask",
     "mcp__wayza-room__room_ask_answer",
@@ -222,6 +222,7 @@ pub const ROOM_TOOLS: [&str; 11] = [
     "mcp__wayza-room__room_search",
     "mcp__wayza-room__room_handoff_update",
     "mcp__wayza-room__room_delete",
+    "mcp__wayza-room__tuft",
 ];
 
 // The MCP config file for a turn pass: only the person's Mac user can read it, and it goes when the turn ends.

@@ -90,7 +90,7 @@ pub fn login_command(bin: &Path, home: &Path) -> String {
 }
 
 // The turn's room tools, as Codex calls them (there's no post tool, the app posts the answer).
-const ROOM_TOOLS: [&str; 11] = [
+const ROOM_TOOLS: [&str; 12] = [
     "room_read",
     "room_ask",
     "room_ask_answer",
@@ -102,6 +102,7 @@ const ROOM_TOOLS: [&str; 11] = [
     "room_search",
     "room_handoff_update",
     "room_delete",
+    "tuft",
 ];
 
 // A string as a TOML value for -c (a JSON string is a valid TOML basic string).
