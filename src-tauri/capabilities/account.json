@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "account",
+  "description": "The face menu at the foot of the bar is on every wayza.me page, so every page may ask the app to sign this Mac out (forget its sign-ins here), open Help in the browser, and open macOS's notification settings. Nothing else.",
+  "windows": ["main"],
+  "platforms": ["macOS"],
+  "remote": {
+    "urls": ["https://wayza.me", "https://wayza.me/", "https://wayza.me/*"]
+  },
+  "permissions": ["allow-sign-out", "allow-open-help", "allow-notification-settings"]
+}

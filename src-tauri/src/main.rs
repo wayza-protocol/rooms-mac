@@ -1383,10 +1383,7 @@ async fn ask_here(h: &AppHandle) {
 #[tauri::command]
 async fn sign_out(h: AppHandle) {
     let app = h.state::<Shared>().inner().clone();
-    if let Some(session) = app.session() {
-        // Its session ends on wayza.com, so this computer leaves your computers and the next one answers.
-        let _ = app.api.delete("/me/session", &session).await;
-    }
+    let session = app.session();
     auth::forget("ai:claude");
     auth::forget("ai:chatgpt");
     for a in app.saved.lock().unwrap().more.clone() {
@@ -1405,7 +1402,13 @@ async fn sign_out(h: AppHandle) {
     }
     app.save();
     log("signed out from the menu");
+    // The window leaves at once, before wayza.com answers, so nothing on the page can start a sign-in meanwhile (7 Dec
+    // 2026: the page went to the sign-in page while the app was still signed in, and the app signed straight back in).
     signed_out(&h);
+    if let Some(session) = session {
+        // Its session ends on wayza.com, so this computer leaves your computers and the next one answers.
+        let _ = app.api.delete("/me/session", &session).await;
+    }
 }
 
 // The session ended (signed out, a new password, 30 days): back to MacFirst1.
