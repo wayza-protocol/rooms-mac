@@ -970,8 +970,15 @@ async fn live(h: AppHandle) {
                 wait = 2
             }
             Err(e) if e.downcast_ref::<Unauthorized>().is_some() => {
-                log("account socket: signed out");
-                signed_out(&h);
+                // Only if the sign-in that was refused is still this app's own. After Sign Out of This Mac and a new
+                // sign-in, the old socket's sign-in is refused a little later, and that must not end the new one (7 Dec
+                // 2026: Codex QA signed out and in again, and 38 s later the app was signed out for good).
+                if app.session().as_deref() == Some(session.as_str()) {
+                    log("account socket: signed out");
+                    signed_out(&h);
+                } else {
+                    log("account socket: an earlier sign-in ended; the new one goes on");
+                }
                 continue;
             }
             Err(e) => {
