@@ -1170,6 +1170,20 @@ fn now_utc() -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", secs / 3600, secs % 3600 / 60, secs % 60)
 }
 
+// ---------- the Mac menu's Settings… and Sign Out of This Mac… ----------
+
+// Settings… opens You in the window. Sign Out of This Mac… asks the page to sign out as its own menu does: the same
+// question first, then wayza.com ends the session and the page sends wayza-sign-out (sign_out below). A window not
+// signed in (the first screen) has nothing to sign out of, so nothing happens there.
+const MENU_SETTINGS: &str = "location.href=window.__wzMe+'/settings'";
+const MENU_SIGN_OUT: &str = "window.__wzSignOut&&window.__wzSignOut()";
+
+fn menu_page(h: &AppHandle, js: &str) {
+    if let Some(w) = window(h) {
+        let _ = w.eval(&format!("window.__wzMe={};{js}", serde_json::to_string(ME).unwrap_or_default()));
+    }
+}
+
 // ---------- the face menu (FaceMenu1): Help, Notifications, Sign out ----------
 
 // Help opens in the browser: the app keeps wayza.com's own pages in its window, but Help is for reading beside it.
@@ -2623,20 +2637,41 @@ fn main() {
             a.manage(app);
             tauri::async_runtime::spawn(live(a.handle().clone()));
             tauri::async_runtime::spawn(activity(a.handle().clone(), a.state::<Shared>().inner().clone()));
-            if update::on(a.handle()) {
+            let updates = update::on(a.handle());
+            if updates {
                 a.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
                 tauri::async_runtime::spawn(update::watch(a.handle().clone(), push_state));
-                // The Mac's own menu, with Check for Updates… after About Wayza, where Mac apps keep it.
+            }
+            // The Mac's own menu (signing out, 7 Dec 2026): Check for Updates… after About Wayza, where Mac apps keep it,
+            // then Settings… (⌘,, which opens You) and Sign Out of This Mac…, which asks first in the window (the bar's menu
+            // does the same: wayza.com app-bar.js window.__wzSignOut). Windows keeps its window without a menu bar: there
+            // the face menu in the window has Sign out of this PC…, so it gets the menu only for updates, as before.
+            if updates || cfg!(target_os = "macos") {
                 let menu = tauri::menu::Menu::default(a.handle())?;
                 let item = tauri::menu::MenuItem::with_id(a.handle(), "check-updates", "Check for Updates…", true, None::<&str>)?;
                 if let Some(app_menu) = menu.items()?.first().and_then(|i| i.as_submenu()) {
-                    app_menu.insert(&item, 1)?;
+                    let mut at = 1;
+                    if updates {
+                        app_menu.insert(&item, at)?;
+                        at += 1;
+                    }
+                    if cfg!(target_os = "macos") {
+                        let settings = tauri::menu::MenuItem::with_id(a.handle(), "settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
+                        let out = tauri::menu::MenuItem::with_id(a.handle(), "sign-out", "Sign Out of This Mac…", true, None::<&str>)?;
+                        app_menu.insert(&tauri::menu::PredefinedMenuItem::separator(a.handle())?, at)?;
+                        app_menu.insert(&settings, at + 1)?;
+                        app_menu.insert(&tauri::menu::PredefinedMenuItem::separator(a.handle())?, at + 2)?;
+                        app_menu.insert(&out, at + 3)?;
+                    }
                 }
                 a.handle().set_menu(menu)?;
-                a.handle().on_menu_event(move |h, e| {
-                    if e.id() == "check-updates" && item.is_enabled().unwrap_or(true) {
+                a.handle().on_menu_event(move |h, e| match e.id().as_ref() {
+                    "check-updates" if item.is_enabled().unwrap_or(true) => {
                         tauri::async_runtime::spawn(check_now(h.clone(), item.clone()));
                     }
+                    "settings" => menu_page(h, MENU_SETTINGS),
+                    "sign-out" => menu_page(h, MENU_SIGN_OUT),
+                    _ => {}
                 });
             }
             Ok(())
