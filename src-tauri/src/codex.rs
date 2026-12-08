@@ -83,12 +83,6 @@ pub fn state(path: &str, home: &Path) -> State {
     }
 }
 
-// The Terminal command that signs Codex in for rooms, with Codex's own ChatGPT sign-in page. Single-quoted for the shell.
-pub fn login_command(bin: &Path, home: &Path) -> String {
-    let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
-    format!("CODEX_HOME={} {} login", q(home), q(bin))
-}
-
 // The turn's room tools, as Codex calls them (there's no post tool, the app posts the answer).
 const ROOM_TOOLS: [&str; 12] = [
     "room_read",
@@ -463,11 +457,6 @@ mod tests {
     #[test]
     fn toml_strings_escape() {
         assert_eq!(toml("a\"b\nc"), "\"a\\\"b\\nc\"");
-    }
-    #[test]
-    fn login_command_quotes_paths() {
-        let c = login_command(Path::new("/opt/homebrew/bin/codex"), Path::new("/Users/jo's/Library/Application Support/x"));
-        assert_eq!(c, "CODEX_HOME='/Users/jo'\\''s/Library/Application Support/x' '/opt/homebrew/bin/codex' login");
     }
 }
 
