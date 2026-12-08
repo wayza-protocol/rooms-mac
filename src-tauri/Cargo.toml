@@ -1,6 +1,6 @@
 [package]
 name = "wayza-rooms"
-version = "0.1.28"
+version = "0.1.29"
 edition = "2021"
 description = "The Wayza app for Mac"
 license = "Apache-2.0"
@@ -27,6 +27,7 @@ anyhow = "1"
 regex = "1" # Unicode classes for names in the "My computer too" dialog (ask.rs)
 ruzstd = "0.8" # Codex chats it keeps compressed (cxchat.rs): pure Rust, nothing to build for both Mac kinds
 tauri-plugin-updater = "2"
+libc = "0.2" # the sign-in's own pseudo-terminal (signin.rs)
 
 # The system's own dialog on the Mac (ask.rs): the same versions Tauri already builds with.
 [target.'cfg(target_os = "macos")'.dependencies]

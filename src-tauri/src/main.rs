@@ -12,6 +12,7 @@ mod ask;
 mod codex;
 mod cxchat;
 mod gemini;
+mod signin;
 mod update;
 
 use base64::Engine as _;
@@ -817,65 +818,79 @@ fn get_claude_code(h: AppHandle) {
     let _ = h.opener().open_url("https://code.claude.com/docs/en/setup", None::<&str>);
 }
 
-// Claude Code signs in in Terminal, with its own sign-in. The app never sees it.
+// Claude Code signs in from the Sign in button with Claude's own page in the person's browser, run by this app out of
+// sight (signin.rs). It used to type the command into a Terminal window, which on the Mac Studio opened empty and did
+// nothing (Graham, 8 Dec 2026): never a bare terminal again.
 #[tauri::command]
 async fn claude_sign_in(h: AppHandle) {
     let app = h.state::<Shared>().inner().clone();
     let Some(bin) = claude::find(&app.path) else { return };
-    // The flag stays until the sign-in really changes on disk (after_sign_in), so a sign-in never finished doesn't show as
-    // signed in (build review 4, item 2).
-    // Only the sign-in, in an empty folder of the app's own: `claude auth login` where this Claude Code has it, so no chat
-    // opens and Claude Code never asks to trust the person's home folder (Graham, 2 Nov 2026: it asked to trust
-    // /Users/graham just to sign in). An older one without it gets /login, still in that empty folder, which it may ask
-    // to trust. Asking Claude Code what it has waits 5 seconds at most and never holds up the window (fresh review).
+    // In an empty folder of the app's own, so Claude Code never asks to trust the person's home folder (Graham, 2 Nov 2026).
     let dir = app.dir.join("sign-in");
     let _ = std::fs::create_dir_all(&dir);
-    let q = |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
-    let ask = tokio::process::Command::new(&bin).args(["auth", "--help"]).env("PATH", &app.path).stdin(std::process::Stdio::null()).kill_on_drop(true).output();
-    let help = match tokio::time::timeout(Duration::from_secs(5), ask).await {
-        Ok(Ok(o)) => String::from_utf8_lossy(&o.stdout).into_owned(),
-        _ => String::new(),
-    };
-    // Claude's long-lived token where this Claude Code makes one: Claude's own page opens, the person says yes there, and
-    // this app keeps the token, so its runs never reach a sign-in's time limit (4 Dec 2026, Launch desk). The screen is
-    // recorded to a file only this app reads (script, owner-only, wide enough that the token isn't wrapped), and wiped
-    // with the window's scrollback once Claude Code is done.
-    if claude::can_make_token(&bin) {
-        let out = dir.join("token-screen.txt");
-        let _ = std::fs::remove_file(&out);
-        let cmd = format!("cd {} && umask 077 && stty cols 500; /usr/bin/script -q {} {} setup-token; printf '\\033[2J\\033[3J\\033[H'; echo 'Done. Wayza has kept Claude'\\''s sign-in. You can close this window.'", q(&dir), q(&out), q(&bin));
-        let script = format!("tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell", cmd.replace('\\', "\\\\").replace('"', "\\\""));
-        let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", &script]).spawn();
-        tauri::async_runtime::spawn(async move { after_token(&h, &app, out).await });
+    let _ = std::fs::remove_file(dir.join("token-screen.txt")); // what the Terminal version left, if anything
+    let _ = std::fs::remove_file(dir.join("page-url.txt"));
+    let Ok(browser) = signin::opener(&dir) else {
+        log("Claude Code sign-in not started: its folder can't be written");
         return;
+    };
+    let browser = browser.display().to_string();
+    let env = [("PATH", app.path.as_str()), ("BROWSER", browser.as_str())];
+    // Claude's long-lived token where this Claude Code makes one: Claude's own page opens, the person says yes there, and
+    // this app keeps the token, so its runs never reach a sign-in's time limit (4 Dec 2026, Launch desk). Otherwise
+    // Claude Code's own sign-in (`claude auth login`), whose change on disk after_sign_in notices.
+    let token = claude::can_make_token(&bin);
+    let args: &[&str] = if token { &["setup-token"] } else { &["auth", "login"] };
+    match signin::start("claude", &bin, args, &dir, &env) {
+        Ok(run) => {
+            log(&format!("Claude Code sign-in started ({}): Claude's page opens in the browser", args.join(" ")));
+            if token {
+                tauri::async_runtime::spawn(async move { after_token(&h, &app, run, dir).await });
+            } else {
+                tauri::async_runtime::spawn(async move { after_sign_in(&h, &app, Maker::Claude).await });
+            }
+        }
+        Err(e) => log(&format!("Claude Code sign-in not started: {e}")),
     }
-    let login = if help.lines().any(|l| l.trim_start().starts_with("login")) { "auth login" } else { "/login" };
-    let cmd = format!("cd {} && {} {login}", q(&dir), q(&bin));
-    let script = format!("tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell", cmd.replace('\\', "\\\\").replace('"', "\\\""));
-    let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", &script]).spawn();
-    tauri::async_runtime::spawn(async move { after_sign_in(&h, &app, Maker::Claude).await });
 }
 
-// Waits up to 15 minutes for the token on Claude Code's screen, keeps it, deletes the screen, and answers what waited.
-async fn after_token(h: &AppHandle, app: &Shared, out: PathBuf) {
-    for _ in 0..450 {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let Ok(screen) = std::fs::read(&out) else { continue };
-        let Some(t) = claude::token_in(&String::from_utf8_lossy(&screen)) else { continue };
-        let _ = std::fs::remove_file(&out);
-        if let Err(e) = auth::keep(claude::TOKEN_ACCOUNT, &t) {
-            log(&format!("Claude's token not kept: {e}"));
+// Waits up to 15 minutes for the token Claude Code prints once the person says yes on Claude's page, keeps it in this
+// app's Keychain entry, brings Wayza back to the front, and answers what waited.
+async fn after_token(h: &AppHandle, app: &Shared, run: signin::Running, dir: PathBuf) {
+    for i in 0..900 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if i == 10 {
+            match std::fs::read_to_string(dir.join("page-url.txt")) {
+                Ok(_) => log("Claude's sign-in page opened in the browser"),
+                Err(_) => log("Claude's sign-in page: Claude Code opened it itself"),
+            }
+        }
+        if let Some(t) = claude::token_in(&run.text()) {
+            run.stop();
+            let _ = std::fs::remove_file(dir.join("page-url.txt"));
+            if let Err(e) = auth::keep(claude::TOKEN_ACCOUNT, &t) {
+                log(&format!("Claude's token not kept: {e}"));
+                return;
+            }
+            log("Claude Code set up for this app with a long-lived token: answering what waited");
+            app.flag(Maker::Claude).store(false, std::sync::atomic::Ordering::SeqCst);
+            app.revoked_at.lock().unwrap()[Maker::Claude.i()] = None;
+            if let Some(w) = window(h) {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+            signed_in_again(h, app).await;
+            catch_up(h, app).await;
             return;
         }
-        log("Claude Code set up for this app with a long-lived token: answering what waited");
-        app.flag(Maker::Claude).store(false, std::sync::atomic::Ordering::SeqCst);
-        app.revoked_at.lock().unwrap()[Maker::Claude.i()] = None;
-        signed_in_again(h, app).await;
-        catch_up(h, app).await;
-        return;
+        if run.has_ended() {
+            log(&format!("Claude Code sign-in ended without a token: {}", signin::plain(&run.text())));
+            return;
+        }
     }
-    let _ = std::fs::remove_file(&out);
-    log("Claude's token setup wasn't finished within 15 minutes");
+    run.stop();
+    log("Claude Code sign-in wasn't finished within 15 minutes");
 }
 
 // ---------- Codex missing or signed out for rooms (MacNoCodex1, MacSignedOutCodex1) ----------
@@ -885,17 +900,42 @@ fn get_codex(h: AppHandle) {
     let _ = h.opener().open_url(codex::OPENAI_CODEX, None::<&str>);
 }
 
-// Codex signs in for rooms in Terminal, with its own ChatGPT sign-in page, into the rooms' own Codex home.
+// Codex signs in for rooms with its own ChatGPT sign-in page in the browser, into the rooms' own Codex home, run by
+// this app out of sight like Claude Code's (signin.rs), never in a Terminal window.
 #[tauri::command]
 fn codex_sign_in(h: AppHandle) {
-    let app = h.state::<Shared>();
+    let app = h.state::<Shared>().inner().clone();
     let Some(bin) = codex::find(&app.path) else { return };
-    let _ = std::fs::create_dir_all(app.codex_home());
-    let cmd = codex::login_command(&bin, &app.codex_home());
-    let script = format!("tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell", cmd.replace('\\', "\\\\").replace('"', "\\\""));
-    let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", &script]).spawn();
-    let (h2, app2) = (h.clone(), app.inner().clone());
-    tauri::async_runtime::spawn(async move { after_sign_in(&h2, &app2, Maker::Chatgpt).await });
+    let home = app.codex_home();
+    let _ = std::fs::create_dir_all(&home);
+    let dir = app.dir.join("sign-in");
+    let _ = std::fs::create_dir_all(&dir);
+    let Ok(browser) = signin::opener(&dir) else {
+        log("Codex sign-in not started: its folder can't be written");
+        return;
+    };
+    let (browser, home) = (browser.display().to_string(), home.display().to_string());
+    let env = [("PATH", app.path.as_str()), ("BROWSER", browser.as_str()), ("CODEX_HOME", home.as_str())];
+    match signin::start("codex", &bin, &["login"], &dir, &env) {
+        Ok(run) => {
+            log("Codex sign-in started: ChatGPT's page opens in the browser");
+            tauri::async_runtime::spawn(async move {
+                // The sign-in ends by itself once the person says yes (or 15 minutes on); its change on disk is what counts.
+                let h2 = h.clone();
+                let watch = tauri::async_runtime::spawn(async move { after_sign_in(&h2, &app, Maker::Chatgpt).await });
+                for _ in 0..900 {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if run.has_ended() {
+                        log(&format!("Codex sign-in ended: {}", signin::plain(&run.text())));
+                        break;
+                    }
+                }
+                run.stop();
+                let _ = watch.await;
+            });
+        }
+        Err(e) => log(&format!("Codex sign-in not started: {e}")),
+    }
 }
 
 // After Sign in: once the new sign-in is on this Mac (Claude Code's Keychain entry or credentials file rewritten, the

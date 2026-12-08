@@ -4931,13 +4931,14 @@ dependencies = [
 
 [[package]]
 name = "wayza-rooms"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "block2",
  "futures-util",
  "keyring",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
