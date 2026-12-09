@@ -2,12 +2,16 @@
 # the build is signed with his Developer ID and notarised, disk image too; without them it is an unsigned build for
 # trying out.
 #
-# A new version in tauri.conf.json, pushed to main (or a tag like v0.1.1 naming it), also puts the build up as a
-# pre-release on this repo, tagged v + the version, once: the disk image, the update (Wayza.app.tar.gz) and its
+# A new version in tauri.conf.json, pushed to main (or a tag like v1.0.1 naming it), also puts the build up as a
+# draft release on this repo, tagged v + the version, once: the disk image, the update (Wayza.app.tar.gz) and its
 # signature (Wayza.app.tar.gz.sig), made here with the update key in the TAURI_SIGNING_PRIVATE_KEY secrets (Graham,
 # 2 Dec 2026: before, the key stayed on his Mac and each release waited for him). wayza.com offers installed apps the
 # newest release with a signature (wayza-server src/wayza/mac-download.js). A tag needs the signing secrets: a release
 # is never unsigned.
+#
+# Drafts (Wayza for Mac 1.0, Graham 9 Dec 2026): a draft is hidden from the public and from wayza.com's update feed.
+# Codex QA installs it on the MacBook Pro and walks it; only then is it published (scripts/publish-release.sh), and every
+# Mac updates. A new draft replaces any older draft that was never published, so only the newest build waits.
 name: Build
 on:
   push:
@@ -65,7 +69,7 @@ jobs:
         with:
           name: Wayza-mac
           path: src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
-      - name: Put the test release up
+      - name: Put the release up as a draft
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         env:
           GH_TOKEN: ${{ github.token }}
@@ -93,5 +97,10 @@ jobs:
           else
             echo "No update key: Check for Updates won't offer $TAG until its signature is added."
           fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Wayza $v (test)" --notes "Test version of the Wayza app for Mac." \
+          # Newest only: an older draft that was never published goes, so only this build waits for its walk.
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq '.[] | select(.draft) | .id' | while read -r id; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"; done
+          # The note is what changed, in the merge's own words (its commit message).
+          git log -1 --format=%B "$GITHUB_SHA" > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "Wayza for Mac $v" --notes-file "$RUNNER_TEMP/notes.md" \
             $b/dmg/*.dmg "$RUNNER_TEMP/Wayza.app.tar.gz" $sig
