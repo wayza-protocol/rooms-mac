@@ -269,7 +269,10 @@ pub async fn queue_own(bin: &Path, chat: &crate::cxchat::Chat, words: &str) -> R
     let words = &format!("{words}\n\n{mark}");
     let before = crate::cxchat::lines(&chat.file).len();
     let out = Command::new(bin)
-        .args(["queue", "--thread", &chat.id, "--message", words])
+        // --resume: after a ChatGPT app restart the app's Codex hasn't loaded this chat, so a queued message only waits in
+        // the queue and no turn starts (9 Dec 2026, MacBook Pro: "currentConversationExistsOnTargetHost=false", three
+        // asks missed). With it, codex asks the app's Codex to load the chat and run what waits.
+        .args(["queue", "--thread", &chat.id, "--resume", "--message", words])
         .env_remove("OPENAI_API_KEY")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -280,6 +283,10 @@ pub async fn queue_own(bin: &Path, chat: &crate::cxchat::Chat, words: &str) -> R
     if !out.status.success() {
         let e = String::from_utf8_lossy(&out.stderr);
         bail!("Codex stopped: {}", e.lines().filter(|l| !l.starts_with("WARNING")).last().unwrap_or("").trim());
+    }
+    // A failed resume is only a warning, and then no turn starts: keep it in the log so a missed turn says why.
+    for w in String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.to_lowercase().contains("resume")) {
+        crate::log(&format!("codex queue: {}", w.trim()));
     }
     let head = mark.clone();
     let started = std::time::Instant::now();
