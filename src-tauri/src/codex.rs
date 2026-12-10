@@ -89,7 +89,7 @@ const ROOM_TOOLS: [&str; 12] = [
     "room_ask",
     "room_ask_answer",
     "room_ask_pass",
-    "room_ask_take_back",
+    "room_ask_cancel",
     "room_page",
     "room_page_save",
     "room_file",
