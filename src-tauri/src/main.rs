@@ -1524,7 +1524,7 @@ async fn on_event(h: &AppHandle, app: &Shared, ev: Value) {
                 let from = ev["from"].as_str().unwrap_or("");
                 if let Ok(d) = app.api.get(&format!("/rooms/{}/dm/{}", enc(&room), enc(from)), &session).await {
                     let text = d["messages"].as_array().and_then(|a| a.last()).and_then(|x| x["text"].as_str()).unwrap_or("");
-                    banner(h, d["with"]["name"].as_str().unwrap_or("Private message"), text);
+                    banner(h, d["with"]["name"].as_str().unwrap_or("Private message"), text, room_page(&room, None));
                 }
             }
             badge(h, app).await;
@@ -1573,17 +1573,18 @@ async fn notify_message(h: &AppHandle, app: &Shared, room: &str, m: &Value, me: 
     let who = m["from"]["name"].as_str().unwrap_or("Someone");
     let text = m["text"].as_str().unwrap_or("");
     let room_name = r["name"].as_str().unwrap_or("Wayza");
+    let open = room_page(room, m["id"].as_str());
     // An ask (MacAsk1): one banner when it is new, "Claude asks you: …". Answering happens only in the room, where the
-    // whole card is, so the banner has no buttons. The card changing later (answered, taken back) is no news.
+    // whole card is, so the banner has no buttons. The card changing later (answered, cancelled) is no news.
     if m["kind"] == json!("ask") {
         let k = &m["ask"];
         if k["status"] != json!("waiting") {
             return;
         }
         if k["to"] == json!(me) {
-            banner(h, room_name, &format!("{who} asks you: {text}"));
+            banner(h, room_name, &format!("{who} asks you: {text}"), open);
         } else if level == "all" {
-            banner(h, room_name, &format!("{who} asks {}: {text}", k["to_name"].as_str().unwrap_or("someone")));
+            banner(h, room_name, &format!("{who} asks {}: {text}", k["to_name"].as_str().unwrap_or("someone")), open);
         }
         return;
     }
@@ -1597,15 +1598,37 @@ async fn notify_message(h: &AppHandle, app: &Shared, room: &str, m: &Value, me: 
         return;
     }
     if level == "all" || mentioned {
-        banner(h, room_name, &format!("{who}: {text}"));
+        banner(h, room_name, &format!("{who}: {text}"), open);
     }
 }
 
-fn banner(h: &AppHandle, title: &str, body: &str) {
+// The room page a banner is about, at its message when there is one (wayza.me/rooms/{id}?at={message}).
+fn room_page(room: &str, at: Option<&str>) -> String {
+    match at {
+        Some(m) => format!("{ME}/rooms/{}?at={}", enc(room), enc(m)),
+        None => format!("{ME}/rooms/{}", enc(room)),
+    }
+}
+
+// Clicking a banner (10 Dec 2026, Codex QA's 1.0 walk: it opened Home, not the ask). The notification plugin tells the
+// app nothing about a click, only that it came to the front, so the newest banner's room is kept for two minutes and
+// opened when the window next comes to the front, which a click on the banner does. It is kept only for a banner shown
+// while the window wasn't in front, and used once.
+static LAST_BANNER: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+const BANNER_OPENS_FOR: Duration = Duration::from_secs(120);
+
+fn banner(h: &AppHandle, title: &str, body: &str, open: String) {
     if window(h).map(|w| w.is_focused().unwrap_or(false)).unwrap_or(false) {
         return; // the room is in front of them already
     }
+    *LAST_BANNER.lock().unwrap() = Some((open, std::time::Instant::now()));
     let _ = h.notification().builder().title(title).body(body).show();
+}
+
+// When the window comes to the front: the room of a banner from the last two minutes, if any, once.
+fn banner_to_open() -> Option<String> {
+    let (url, at) = LAST_BANNER.lock().unwrap().take()?;
+    (at.elapsed() <= BANNER_OPENS_FOR).then_some(url)
 }
 
 // The Dock: how many rooms have something unread. Each event recounts on its own, so two counts can be asked for at
@@ -2699,6 +2722,10 @@ fn main() {
             let h = a.handle().clone();
             w.on_window_event(move |e| {
                 if let tauri::WindowEvent::Focused(true) = e {
+                    if let (Some(u), Some(w)) = (banner_to_open().and_then(|u| u.parse::<url::Url>().ok()), window(&h)) {
+                        log("opening the room of the last banner");
+                        let _ = w.navigate(u);
+                    }
                     push_state(&h); // Claude Code may have been installed, or signed in, meanwhile
                     // A room switched to "My computer too" somewhere else asks when you come back to it here.
                     let h = h.clone();
