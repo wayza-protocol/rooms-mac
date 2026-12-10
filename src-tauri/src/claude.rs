@@ -215,7 +215,7 @@ pub const ROOM_TOOLS: [&str; 12] = [
     "mcp__wayza-room__room_ask",
     "mcp__wayza-room__room_ask_answer",
     "mcp__wayza-room__room_ask_pass",
-    "mcp__wayza-room__room_ask_take_back",
+    "mcp__wayza-room__room_ask_cancel",
     "mcp__wayza-room__room_page",
     "mcp__wayza-room__room_page_save",
     "mcp__wayza-room__room_file",

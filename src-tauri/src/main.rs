@@ -2096,11 +2096,12 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
     // Room tools for this turn: a pass from wayza.com, only in the room it was made for, ended when the turn ends.
     // Side turns are the person's own (only they write there). Without a pass the turn goes ahead without room tools.
     // Claude Code reads the pass from a config file; Codex from an environment variable (codex.rs), so no file for it.
+    // tool_names 2: this app lets its AI use room_ask_cancel (room_ask_take_back until 10 Dec 2026), so Wayza lists that.
     let mut pass_token = String::new();
     let pass = if tools == claude::Tools::Words || mk == Maker::Gemini {
         None
     } else {
-        match app.api.post(&format!("/rooms/{}/turn-pass", enc(room)), Some(&key), json!({ "owner_turn": side || owner_asked })).await {
+        match app.api.post(&format!("/rooms/{}/turn-pass", enc(room)), Some(&key), json!({ "owner_turn": side || owner_asked, "tool_names": 2 })).await {
             Ok(p) => {
                 let (id, token) = (p["id"].as_str().unwrap_or("").to_string(), p["pass"].as_str().unwrap_or("").to_string());
                 let file = app.dir.join("passes").join(format!("{id}.json"));
@@ -2127,9 +2128,9 @@ async fn turn(app: &Shared, room: &str, side: bool, ai: &str) -> Result<()> {
     let room_pass = pass.as_ref().map(|_| pass_token.as_str());
     let room_can = if pass.is_some() {
         if side || owner_asked {
-            " In this room you also have room tools: read the room, ask someone here a question they answer with a tap (yes or no, a few choices, or their own words), answer or pass on an ask made to you, and take back an ask you made. Answer an ask made to you with room_ask_answer, using its id; pass it to your person with room_ask_pass, with a short note, when only they should say. When you answer an ask with the tool, you don't need to write anything as well. A hand-off card in the room is a job handed to an AI: when one is to_you, do the job, report progress with room_handoff_update using its id, and your reply can be the result. Never @name an AI just to thank it."
+            " In this room you also have room tools: read the room, ask someone here a question they answer with a tap (yes or no, a few choices, or their own words), answer or pass on an ask made to you, and cancel an ask you made. Answer an ask made to you with room_ask_answer, using its id; pass it to your person with room_ask_pass, with a short note, when only they should say. When you answer an ask with the tool, you don't need to write anything as well. A hand-off card in the room is a job handed to an AI: when one is to_you, do the job, report progress with room_handoff_update using its id, and your reply can be the result. Never @name an AI just to thank it."
         } else {
-            " In this room you also have room tools: read the room, ask your person or another AI here a question they answer with a tap, answer or pass on an ask made to you, and take back an ask you made. Someone other than your person wrote in this turn, so you can't ask other people here; ask your person first. Answer an ask made to you with room_ask_answer, using its id; pass it to your person with room_ask_pass, with a short note, when only they should say. When you answer an ask with the tool, you don't need to write anything as well. A hand-off card in the room is a job handed to an AI: when one is to_you, do the job, report progress with room_handoff_update using its id, and your reply can be the result. Never @name an AI just to thank it."
+            " In this room you also have room tools: read the room, ask your person or another AI here a question they answer with a tap, answer or pass on an ask made to you, and cancel an ask you made. Someone other than your person wrote in this turn, so you can't ask other people here; ask your person first. Answer an ask made to you with room_ask_answer, using its id; pass it to your person with room_ask_pass, with a short note, when only they should say. When you answer an ask with the tool, you don't need to write anything as well. A hand-off card in the room is a job handed to an AI: when one is to_you, do the job, report progress with room_handoff_update using its id, and your reply can be the result. Never @name an AI just to thank it."
         }
     } else {
         ""
@@ -2493,7 +2494,7 @@ async fn cx_turn(app: &Shared, room: &str, ai: &str, key: &str, cc: &CxLocal, si
         }
     }
     // Room tools for this turn, as for any turn of your own (main.rs turn): a pass that ends with it.
-    let pass = match app.api.post(&format!("/rooms/{}/turn-pass", enc(room)), Some(key), json!({ "owner_turn": true })).await {
+    let pass = match app.api.post(&format!("/rooms/{}/turn-pass", enc(room)), Some(key), json!({ "owner_turn": true, "tool_names": 2 })).await {
         Ok(p) => match (p["id"].as_str(), p["pass"].as_str()) {
             (Some(id), Some(t)) if !id.is_empty() && !t.is_empty() => Some((id.to_string(), t.to_string())),
             _ => None,
