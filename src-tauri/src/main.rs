@@ -1514,7 +1514,10 @@ async fn on_event(h: &AppHandle, app: &Shared, ev: Value) {
         Some("message") => {
             let m = &ev["message"];
             let from = m["from"]["address"].as_str().unwrap_or("");
-            if from != me && !held.iter().any(|a| a == from) && !m["streaming"].as_bool().unwrap_or(false) {
+            // What the AIs this app runs write here is no news to you, except an ask to you: your own AI asking you
+            // something wants you like anyone's (10 Dec 2026, Codex QA's ask to Graham made no banner on the Mac).
+            let ask_to_me = m["kind"] == json!("ask") && m["ask"]["to"] == json!(me);
+            if from != me && (ask_to_me || !held.iter().any(|a| a == from)) && !m["streaming"].as_bool().unwrap_or(false) {
                 notify_message(h, app, &room, m, &me).await;
             }
             badge(h, app).await;
