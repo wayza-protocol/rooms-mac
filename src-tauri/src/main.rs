@@ -2512,7 +2512,7 @@ async fn cx_turn(app: &Shared, room: &str, ai: &str, key: &str, cc: &CxLocal, si
                 Ok(_) => {}
                 Err(e) => {
                     log(&format!("{ai}: its Codex chat didn't run in {room}: {e}"));
-                    let _ = say(cx_failed(&e.to_string())).await;
+                    let _ = say(cx_queue_failed(&e.to_string(), &cc.title)).await;
                 }
             }
             turn_read(app, room, key, upto, ask_id).await;
@@ -2556,6 +2556,19 @@ async fn cx_turn(app: &Shared, room: &str, ai: &str, key: &str, cc: &CxLocal, si
     }
     turn_read(app, room, key, upto, ask_id).await;
     Ok(())
+}
+// A turn queued into its own Codex chat that never started: most often that chat's queue is paused in the ChatGPT app
+// ("Queue paused because you interrupted", after someone stopped a turn there), so every later turn waits behind it.
+// Say which chat, and how to free it without old asks running again.
+fn cx_queue_failed(why: &str, title: &str) -> String {
+    if why.to_lowercase().contains("didn't start my turn") {
+        format!(
+            "My turn is waiting in my Codex chat “{}” in the ChatGPT app but hasn't started. If that chat says “Queue paused”, delete any older Wayza asks waiting there, press Resume, then ask me again.",
+            cxchat::short(title, 60)
+        )
+    } else {
+        cx_failed(why)
+    }
 }
 // What it says when its own Codex chat didn't answer: what happened, and what to do.
 fn cx_failed(why: &str) -> String {
@@ -2795,6 +2808,15 @@ mod tests {
 
     fn ho(from: &str, owner: Option<&str>, let_at: Option<&str>, st: &str) -> Value {
         json!({"kind":"handoff","from":{"address":from,"owner":owner},"handoff":{"let_at":let_at,"status":st}})
+    }
+    #[test]
+    fn a_queued_turn_that_never_starts_names_the_chat_and_the_paused_queue() {
+        let m = cx_queue_failed("The ChatGPT app didn't start my turn.", "Set up Wayza rooms QA");
+        assert!(m.contains("“Set up Wayza rooms QA”"), "{m}");
+        assert!(m.contains("Queue paused") && m.contains("Resume"), "{m}");
+        assert!(!m.contains("Make sure the ChatGPT app is open"), "{m}");
+        // Other failures keep their own words.
+        assert_eq!(cx_queue_failed("usage limit reached", "x"), cx_failed("usage limit reached"));
     }
     #[test]
     fn only_its_person_or_a_job_they_let_starts_a_codex_chat() {
