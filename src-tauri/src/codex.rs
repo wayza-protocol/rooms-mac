@@ -256,6 +256,30 @@ pub fn app_open() -> bool {
 // run for an hour (6 Dec 2026: Codex QA's 36-walk list ran past the old 20-minute cap, the app let go of the chat while
 // that turn still ran, queued the next job behind it, and 90 s later said the ChatGPT app didn't pick it up).
 const QUEUE_START_SECS: u64 = 90;
+// How long a queued turn may wait in a free chat before the app opens that chat in the ChatGPT app. The ChatGPT app
+// closes a chat nobody has used for a while (15 Dec 2026: Codex QA's chat was shut down at 02:01 after three quiet
+// hours), and it runs Codex's queue only for chats it has open, so a turn queued to a closed chat waits until someone
+// opens it. `codex queue --resume` can't open it either: the app's Codex has no daemon to reach ("start a local daemon").
+const QUEUE_OPEN_SECS: u64 = 10;
+
+// The link that opens a chat in the ChatGPT app.
+pub fn chat_link(id: &str) -> String {
+    format!("codex://threads/{}", id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>())
+}
+
+// Opens the chat in the ChatGPT app, so the app loads it and runs its queue (proved on the MacBook Pro, 15 Dec 2026: two
+// turns queued to a closed chat started 8 s after the link). The app comes to the front even with `open -g`. A chat the
+// app has open runs its queue while another chat is on screen (same day: started in 6 s), so this is needed only once
+// the app has closed the chat.
+fn open_chat(id: &str) -> bool {
+    std::process::Command::new("/usr/bin/open")
+        .args(["-g", &chat_link(id)])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
 const QUEUE_TURN_SECS: u64 = 20 * 60;
 const QUEUE_MAX_SECS: u64 = 4 * 60 * 60;
 
@@ -287,6 +311,7 @@ pub async fn queue_own(bin: &Path, chat: &crate::cxchat::Chat, words: &str) -> R
     let mut moved_at = std::time::Instant::now();
     let mut seen = before;
     let mut turn: Option<String> = None;
+    let mut opened = false;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         let lines = crate::cxchat::lines(&chat.file);
@@ -301,6 +326,14 @@ pub async fn queue_own(bin: &Path, chat: &crate::cxchat::Chat, words: &str) -> R
         // Codex's queue, and the 90 s to start count only from when that chat is free.
         if turn.is_none() && turn_open(&lines) {
             free_since = std::time::Instant::now();
+        }
+        // Not started in a free chat: the ChatGPT app may have closed it, so open it there once, and give it the full
+        // time to start from then.
+        if turn.is_none() && !opened && free_since.elapsed().as_secs() > QUEUE_OPEN_SECS {
+            opened = true;
+            if open_chat(&chat.id) {
+                free_since = std::time::Instant::now();
+            }
         }
         if turn.is_none() && free_since.elapsed().as_secs() > QUEUE_START_SECS {
             bail!("The ChatGPT app didn't start my turn.");
@@ -453,6 +486,11 @@ mod tests {
         assert!(turn_open(&l));
         l.push(ev(r#"{"type":"turn_aborted","turn_id":null}"#));
         assert!(!turn_open(&l), "stopped in the app");
+    }
+    #[test]
+    fn links_to_the_chat() {
+        assert_eq!(chat_link("01a24585-5b27-79c2-a5cc-34b03b2c0f75"), "codex://threads/01a24585-5b27-79c2-a5cc-34b03b2c0f75");
+        assert_eq!(chat_link("a/../b?x=1"), "codex://threads/abx1", "only the id's own characters");
     }
     #[test]
     fn toml_strings_escape() {

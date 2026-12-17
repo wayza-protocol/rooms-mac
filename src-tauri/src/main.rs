@@ -2576,7 +2576,7 @@ fn cx_failed(why: &str) -> String {
     if low.contains("folder of your codex chat") {
         "The folder of my Codex chat isn't on this Mac any more, so I couldn't answer. Pick the chat again in the Wayza app.".into()
     } else if low.contains("didn't start my turn") {
-        "The ChatGPT app didn't pick up my turn, so I couldn't answer. Make sure the ChatGPT app is open on this Mac, then ask me again.".into()
+        "The ChatGPT app didn't pick up my turn, even after I opened my Codex chat there, so I couldn't answer. Make sure the ChatGPT app is open on this Mac, then ask me again.".into()
     } else if low.contains("stopped in the chatgpt app") {
         "My turn was stopped in the ChatGPT app, so I didn't answer.".into()
     } else if low.contains("usage limit") {
